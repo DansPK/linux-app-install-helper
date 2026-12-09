@@ -1,0 +1,20 @@
+[package]
+name = "linux-app-install-helper"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.74"
+description = "A minimal TUI to search, install, update and remove apps on Linux (pacman/AUR, apt, dnf, yum, zypper, apk, xbps, Flatpak, Snap)"
+license = "MIT"
+
+[[bin]]
+name = "linux-app-install-helper"
+path = "src/main.rs"
+
+[dependencies]
+ratatui = "0.29"
+signal-hook = "0.3"
+
+[profile.release]
+lto = true
+strip = true
+codegen-units = 1
