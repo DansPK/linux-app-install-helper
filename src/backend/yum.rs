@@ -13,9 +13,12 @@ fn strip_arch(s: &str) -> &str {
 
 /// `yum search` output: "name.arch : summary" (plus "=== ... ===" headers).
 pub fn search(_b: &Backends, q: &str) -> Vec<Package> {
-    let installed = rpm_installed();
     let args = ["-q", "search"].into_iter().chain(q.split_whitespace());
-    let pkgs = output("yum", args)
+    parse_search(&output("yum", args), &rpm_installed())
+}
+
+fn parse_search(out: &str, installed: &HashSet<String>) -> Vec<Package> {
+    let pkgs = out
         .lines()
         .filter_map(|l| {
             let (left, summary) = l.split_once(" : ")?;
@@ -55,9 +58,12 @@ pub fn remove(b: &Backends, pkgs: &[Package]) -> Cmds {
 
 /// `yum check-update`: "name.arch   version   repo" lines.
 pub fn updates(_b: &Backends) -> Vec<Package> {
-    let current = super::dnf::rpm_versions();
+    parse_check_update(&output("yum", ["-q", "check-update"]), &super::dnf::rpm_versions())
+}
+
+fn parse_check_update(out: &str, current: &std::collections::HashMap<String, String>) -> Vec<Package> {
     let mut pkgs = Vec::new();
-    for l in output("yum", ["-q", "check-update"]).lines() {
+    for l in out.lines() {
         if l.starts_with("Obsoleting") {
             break;
         }
@@ -78,4 +84,32 @@ pub fn update(b: &Backends, pkgs: &[Package]) -> Cmds {
 
 pub fn full_update(b: &Backends) -> Cmds {
     vec![b.sudo(&["yum", "update"], [])]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_output() {
+        let out = "============ N/S matched: vim ============\n\
+                   vim-enhanced.x86_64 : A version of the VIM editor\n\
+                   vim-common.x86_64 : The common files\n\
+                   vim-common.i686 : The common files\n";
+        let p = parse_search(out, &HashSet::from(["vim-common".to_string()]));
+        assert_eq!(p.len(), 2, "header skipped, arches merged");
+        assert_eq!(p[0].name, "vim-enhanced");
+        assert!(p[1].installed);
+    }
+
+    #[test]
+    fn check_update_output() {
+        let current = std::collections::HashMap::from([("bash".to_string(), "4.2.46-34.el7".to_string())]);
+        let out = "\nbash.x86_64     4.2.46-35.el7_9     updates\nObsoleting Packages\nfoo.x86_64 1 base\n";
+        let p = parse_check_update(out, &current);
+        assert_eq!(p.len(), 1);
+        assert_eq!((p[0].name.as_str(), p[0].repo.as_str()), ("bash", "updates"));
+        assert_eq!(p[0].version, "4.2.46-34.el7");
+        assert_eq!(p[0].new_version.as_deref(), Some("4.2.46-35.el7_9"));
+    }
 }

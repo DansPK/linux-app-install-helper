@@ -1,5 +1,8 @@
 # linux-app-install-helper
 
+[![CI](https://github.com/DansPK/linux-app-install-helper/actions/workflows/ci.yml/badge.svg)](https://github.com/DansPK/linux-app-install-helper/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 A minimal terminal UI to **search, install, update and remove apps** on Linux, with
 one interface for every major package manager.
 
@@ -31,6 +34,9 @@ Run it with `laih` (or the full name `linux-app-install-helper`).
 - **Installed tab**: browse and filter what you have installed.
 - **Safe by design**: every action asks first and shows the exact command, then runs it
   in your terminal so you see the output and type your own password.
+- **Robust**: slow or stuck commands time out, searches for an old query are cancelled
+  as you type, failures are shown instead of silently returning nothing, and nothing
+  keeps running after you quit.
 - Minimal look that uses your terminal's own colors.
 
 ## Supported package managers
@@ -52,6 +58,18 @@ The system package manager is detected automatically.
 To force a specific manager, set `LAIH_PM`, e.g. `LAIH_PM=apt laih`.
 
 ## Installation
+
+### Prebuilt binary (any distro, no Rust needed)
+
+Download the archive for your CPU (`x86_64` or `aarch64`) from the
+[Releases](https://github.com/DansPK/linux-app-install-helper/releases) page. The binary
+is static, so it runs on any distro:
+
+```sh
+tar xf linux-app-install-helper-*-x86_64-unknown-linux-musl.tar.gz
+install -Dm755 linux-app-install-helper ~/.local/bin/linux-app-install-helper
+ln -sf linux-app-install-helper ~/.local/bin/laih
+```
 
 ### From source (any distro)
 
@@ -91,6 +109,8 @@ Start typing to search. `✓` marks installed apps and `●` marks apps you've s
 | Key | Action |
 | --- | --- |
 | type | search (results update as you type) |
+| `←` `→` `home` `end` | move the cursor in the search box |
+| `ctrl-u` / `ctrl-w` | delete to the start / delete the previous word |
 | `enter` | jump to the results list |
 | `↑` `↓` / `j` `k` | move |
 | `space` | mark / unmark an app (marks stay while you search for more) |
@@ -128,11 +148,18 @@ Notes for some distros:
 - If `sudo` isn't installed but `doas` is, `doas` is used. When run as root, no prefix
   is added.
 
-## Building
+## Development
 
 ```sh
-cargo build --release
+cargo build --release     # build
+cargo test                # parser and command tests for every package manager
+cargo clippy --all-targets -- -D warnings
+cargo fmt
 ```
+
+CI runs all of these on every push, and also checks that the code still builds with the
+minimum supported Rust version (1.74). Pushing a tag like `v0.2.0` builds static
+binaries and attaches them to a GitHub release.
 
 The code is organized as:
 
@@ -140,10 +167,12 @@ The code is organized as:
 - `src/ui.rs`: drawing (built with [ratatui](https://ratatui.rs))
 - `src/backend/`: one module per package manager (`pacman.rs`, `apt.rs`, `dnf.rs`,
   `yum.rs`, `zypper.rs`, `apk.rs`, `xbps.rs`, `flatpak.rs`, `snap.rs`)
+- `src/backend/run.rs`: runs commands with a timeout and cancellation, and collects errors
 
 Adding a package manager means writing one module with the same small set of
 functions (`search`, `installed`, `details`, `install`, `remove`, `updates`, `update`,
-`full_update`) and adding it to the `Native` list in `src/backend/mod.rs`.
+`full_update`) and adding it to the `Native` list in `src/backend/mod.rs`. Keep the
+parsing in small pure functions and add tests with real output from that tool.
 
 ## Contributing
 

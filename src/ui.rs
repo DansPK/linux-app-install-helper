@@ -3,7 +3,10 @@ use crate::{ActionKind, App, Confirm, Focus, View};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, Paragraph, Wrap};
+use ratatui::widgets::{
+    Block, BorderType, Clear, List, ListItem, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
+    Wrap,
+};
 use ratatui::Frame;
 
 // Plain ANSI colors so the app follows the terminal's own theme.
@@ -57,7 +60,9 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
         Some(n) if n > 0 => format!("Updates ({n})"),
         _ => "Updates".to_string(),
     };
-    for (v, label) in [(View::Search, "Search"), (View::Installed, "Installed"), (View::Updates, updates.as_str())] {
+    for (v, label) in
+        [(View::Search, "Search"), (View::Installed, "Installed"), (View::Updates, updates.as_str())]
+    {
         let style = if app.view == v {
             Style::new().fg(ACCENT).add_modifier(Modifier::REVERSED | Modifier::BOLD)
         } else {
@@ -74,11 +79,7 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
         if i > 0 {
             right.push(Span::styled(" · ", Style::new().fg(MUTED)));
         }
-        let style = if flt == app.filter {
-            Style::new().fg(ACCENT).bold()
-        } else {
-            Style::new().fg(MUTED)
-        };
+        let style = if flt == app.filter { Style::new().fg(ACCENT).bold() } else { Style::new().fg(MUTED) };
         right.push(Span::styled(flt.label(), style));
     }
     right.push(Span::raw(" "));
@@ -95,7 +96,8 @@ fn draw_search(f: &mut Frame, area: Rect, app: &App) {
     let mut block = panel(title.into(), focused);
     if app.loading {
         block = block.title(
-            Line::from(Span::styled(" loading… ", Style::new().fg(Color::Yellow))).alignment(Alignment::Right),
+            Line::from(Span::styled(" loading… ", Style::new().fg(Color::Yellow)))
+                .alignment(Alignment::Right),
         );
     }
     let inner = block.inner(area);
@@ -109,15 +111,22 @@ fn draw_search(f: &mut Frame, area: Rect, app: &App) {
     } else {
         Line::from(vec![prompt, Span::raw(app.query.as_str())])
     };
-    f.render_widget(Paragraph::new(line).block(block), area);
+    // Display width up to the cursor (wide characters count double).
+    let before: String = app.query.chars().take(app.cursor).collect();
+    let cursor_x = 2 + Span::raw(before).width() as u16;
+    // Scroll sideways when the query is longer than the box.
+    let offset = cursor_x.saturating_sub(inner.width.saturating_sub(1));
+    f.render_widget(Paragraph::new(line).block(block).scroll((0, offset)), area);
     if focused {
-        let x = inner.x + 2 + app.query.chars().count() as u16;
-        f.set_cursor_position((x.min(inner.right().saturating_sub(1)), inner.y));
+        f.set_cursor_position((inner.x + cursor_x - offset, inner.y));
     }
 }
 
 fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
     let title = match app.view {
+        View::Search if app.found > app.results.len() => {
+            format!("Results ({} of {} found)", app.visible.len(), app.found)
+        }
         View::Search => format!("Results ({})", app.visible.len()),
         View::Installed => format!("Installed ({})", app.visible.len()),
         View::Updates => format!("Updates ({})", app.visible.len()),
@@ -125,8 +134,11 @@ fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
     let mut block = panel(title, app.focus == Focus::List);
     if !app.marked.is_empty() {
         block = block.title(
-            Line::from(Span::styled(format!(" ● {} marked ", app.marked.len()), Style::new().fg(Color::Yellow).bold()))
-                .alignment(Alignment::Right),
+            Line::from(Span::styled(
+                format!(" ● {} marked ", app.marked.len()),
+                Style::new().fg(Color::Yellow).bold(),
+            ))
+            .alignment(Alignment::Right),
         );
     }
 
@@ -154,23 +166,30 @@ fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
         .iter()
         .map(|&i| {
             let p = &app.results[i];
-            ListItem::new(Line::from(vec![
-                Span::styled(if app.is_marked(p) { "● " } else { "  " }, Style::new().fg(Color::Yellow).bold()),
-                Span::styled(if p.installed { "✓ " } else { "  " }, Style::new().fg(Color::Green)),
-                Span::styled(format!("{:<8}", p.source.label()), Style::new().fg(source_color(p.source))),
-                Span::styled(p.display.clone(), Style::new().bold()),
-                Span::raw("  "),
-            ]
-            .into_iter()
-            .chain(match &p.new_version {
-                Some(new) => vec![
-                    Span::styled(p.version.clone(), Style::new().fg(MUTED)),
-                    Span::styled(" → ", Style::new().fg(MUTED)),
-                    Span::styled(new.clone(), Style::new().fg(Color::Green)),
-                ],
-                None => vec![Span::styled(p.description.clone(), Style::new().add_modifier(Modifier::DIM))],
-            })
-            .collect::<Vec<_>>()))
+            ListItem::new(Line::from(
+                vec![
+                    Span::styled(
+                        if app.is_marked(p) { "● " } else { "  " },
+                        Style::new().fg(Color::Yellow).bold(),
+                    ),
+                    Span::styled(if p.installed { "✓ " } else { "  " }, Style::new().fg(Color::Green)),
+                    Span::styled(format!("{:<8}", p.source.label()), Style::new().fg(source_color(p.source))),
+                    Span::styled(p.display.clone(), Style::new().bold()),
+                    Span::raw("  "),
+                ]
+                .into_iter()
+                .chain(match &p.new_version {
+                    Some(new) => vec![
+                        Span::styled(p.version.clone(), Style::new().fg(MUTED)),
+                        Span::styled(" → ", Style::new().fg(MUTED)),
+                        Span::styled(new.clone(), Style::new().fg(Color::Green)),
+                    ],
+                    None => {
+                        vec![Span::styled(p.description.clone(), Style::new().add_modifier(Modifier::DIM))]
+                    }
+                })
+                .collect::<Vec<_>>(),
+            ))
         })
         .collect();
 
@@ -179,9 +198,27 @@ fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
         .highlight_symbol("› ")
         .highlight_style(Style::new().bg(Color::DarkGray));
     f.render_stateful_widget(list, area, &mut app.list_state);
+    let rows = app.visible.len();
+    scrollbar(f, area, rows, app.list_state.selected().unwrap_or(0), area.height.saturating_sub(2) as usize);
 }
 
-fn draw_details(f: &mut Frame, area: Rect, app: &App) {
+/// Thin scrollbar on the right border, only when the content overflows.
+fn scrollbar(f: &mut Frame, area: Rect, content: usize, position: usize, viewport: usize) {
+    if content <= viewport {
+        return;
+    }
+    let mut state = ScrollbarState::new(content).position(position).viewport_content_length(viewport);
+    let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+        .begin_symbol(None)
+        .end_symbol(None)
+        .track_symbol(Some("│"))
+        .track_style(Style::new().fg(MUTED))
+        .thumb_style(Style::new().fg(ACCENT));
+    let inner = Rect { y: area.y + 1, height: area.height.saturating_sub(2), ..area };
+    f.render_stateful_widget(bar, inner, &mut state);
+}
+
+fn draw_details(f: &mut Frame, area: Rect, app: &mut App) {
     let block = panel("Details".into(), false);
     let Some(p) = app.selected() else {
         f.render_widget(block, area);
@@ -220,6 +257,10 @@ fn draw_details(f: &mut Frame, area: Rect, app: &App) {
         Some(info) => {
             let w = info.iter().map(|(k, _)| k.len()).max().unwrap_or(0).min(16);
             for (k, v) in info {
+                if k == "!" {
+                    lines.push(Line::from(Span::styled(format!("⚠ {v}"), Style::new().fg(Color::Red))));
+                    continue;
+                }
                 lines.push(Line::from(vec![
                     Span::styled(format!("{k:<w$}"), Style::new().fg(MUTED)),
                     Span::raw("  "),
@@ -229,11 +270,18 @@ fn draw_details(f: &mut Frame, area: Rect, app: &App) {
         }
     }
 
-    let para = Paragraph::new(lines)
-        .block(block)
-        .wrap(Wrap { trim: false })
-        .scroll((app.detail_scroll, 0));
+    // Stop scrolling at the end of the content (estimate wrapped lines).
+    let inner = block.inner(area);
+    let width = inner.width.max(1) as usize;
+    let total: usize = lines.iter().map(|l| l.width().max(1).div_ceil(width)).sum();
+    let max_scroll = total.saturating_sub(inner.height as usize);
+    app.detail_scroll = app.detail_scroll.min(max_scroll as u16);
+
+    let para = Paragraph::new(lines).block(block).wrap(Wrap { trim: false }).scroll((app.detail_scroll, 0));
     f.render_widget(para, area);
+    if max_scroll > 0 {
+        scrollbar(f, area, max_scroll + 1, app.detail_scroll as usize, 1);
+    }
 }
 
 fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
@@ -277,14 +325,23 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         spans.push(Span::styled(key, Style::new().fg(ACCENT).bold()));
         spans.push(Span::styled(format!(" {desc}  "), Style::new().fg(MUTED)));
     }
-    f.render_widget(Line::from(spans), area);
-
-    if let Some(s) = &app.status {
-        let color = if s.error { Color::Red } else { Color::Green };
-        f.render_widget(
-            Line::from(Span::styled(format!("{} ", s.text), Style::new().fg(color))).alignment(Alignment::Right),
-            area,
-        );
+    match app.status.as_ref().filter(|s| s.visible()) {
+        // Errors take the whole line so they can be read in full.
+        Some(s) if s.error => {
+            f.render_widget(
+                Line::from(Span::styled(format!(" ⚠ {}", s.text), Style::new().fg(Color::Red))),
+                area,
+            );
+        }
+        Some(s) => {
+            f.render_widget(Line::from(spans), area);
+            f.render_widget(
+                Line::from(Span::styled(format!("{} ", s.text), Style::new().fg(Color::Green)))
+                    .alignment(Alignment::Right),
+                area,
+            );
+        }
+        None => f.render_widget(Line::from(spans), area),
     }
 }
 
@@ -309,14 +366,18 @@ fn draw_confirm(f: &mut Frame, c: &Confirm) {
     };
     let mut lines = vec![Line::from(Span::styled(title, Style::new().bold())), Line::default()];
     for p in c.pkgs.iter().take(MAX_ROWS) {
-        lines.push(Line::from(vec![
-            Span::styled(format!("  {:<8}", p.source.label()), Style::new().fg(source_color(p.source))),
-            Span::styled(p.display.clone(), Style::new().bold()),
-            Span::styled(format!("  {}", p.version), Style::new().fg(MUTED)),
-        ]
-        .into_iter()
-        .chain(p.new_version.iter().map(|n| Span::styled(format!(" → {n}"), Style::new().fg(Color::Green))))
-        .collect::<Vec<_>>()));
+        lines.push(Line::from(
+            vec![
+                Span::styled(format!("  {:<8}", p.source.label()), Style::new().fg(source_color(p.source))),
+                Span::styled(p.display.clone(), Style::new().bold()),
+                Span::styled(format!("  {}", p.version), Style::new().fg(MUTED)),
+            ]
+            .into_iter()
+            .chain(
+                p.new_version.iter().map(|n| Span::styled(format!(" → {n}"), Style::new().fg(Color::Green))),
+            )
+            .collect::<Vec<_>>(),
+        ));
     }
     if c.pkgs.len() > MAX_ROWS {
         lines.push(Line::from(Span::styled(
@@ -370,7 +431,8 @@ fn draw_help(f: &mut Frame) {
         ("Search box", ""),
         ("  type", "search every source"),
         ("  enter", "search now, jump to results"),
-        ("  ctrl-u / ctrl-w", "clear / delete word"),
+        ("  ← → home end", "move the cursor"),
+        ("  ctrl-u / ctrl-w", "delete to start / delete word"),
         ("  esc", "clear, or quit if empty"),
         ("", ""),
         ("Results", ""),

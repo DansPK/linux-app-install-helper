@@ -26,8 +26,11 @@ fn with_display(mut p: Package, name: String) -> Package {
 }
 
 pub fn search(q: &str) -> Vec<Package> {
-    let installed = installed_set();
     let out = output("flatpak", ["search", "--columns=application,name,description,version,remotes", q]);
+    parse_search(&out, &installed_set())
+}
+
+fn parse_search(out: &str, installed: &HashSet<String>) -> Vec<Package> {
     out.lines()
         .filter_map(row)
         .map(|f| {
@@ -57,6 +60,10 @@ pub fn details(p: &Package) -> Vec<(String, String)> {
     } else {
         output("flatpak", ["remote-info", &p.repo, &p.name])
     };
+    parse_info(&out)
+}
+
+fn parse_info(out: &str) -> Vec<(String, String)> {
     // flatpak right-aligns its keys: "          ID: org.foo.Bar"
     out.lines()
         .map(str::trim)
@@ -86,12 +93,18 @@ pub fn install(pkgs: &[Package]) -> Cmds {
 }
 
 pub fn updates() -> Vec<Package> {
-    let current: HashMap<String, String> = output("flatpak", ["list", "--app", "--columns=application,version"])
+    let list = output("flatpak", ["list", "--app", "--columns=application,version"]);
+    let out =
+        output("flatpak", ["remote-ls", "--updates", "--app", "--columns=application,name,version,origin"]);
+    parse_updates(&out, &list)
+}
+
+fn parse_updates(out: &str, list: &str) -> Vec<Package> {
+    let current: HashMap<String, String> = list
         .lines()
         .filter_map(|l| l.split_once('\t'))
         .map(|(a, v)| (a.trim().to_string(), v.trim().to_string()))
         .collect();
-    let out = output("flatpak", ["remote-ls", "--updates", "--app", "--columns=application,name,version,origin"]);
     out.lines()
         .filter_map(row)
         .map(|f| {
@@ -100,4 +113,53 @@ pub fn updates() -> Vec<Package> {
             with_display(p, get(&f, 1))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_output() {
+        let out = "org.mozilla.firefox\tFirefox\tFast, Private & Safe Web Browser\t133.0\tflathub\n\
+                   io.example.App\t\tNo pretty name\t1.0\tfedora,flathub\n";
+        let p = parse_search(out, &HashSet::from(["org.mozilla.firefox".to_string()]));
+        assert_eq!(p.len(), 2);
+        assert_eq!(
+            (p[0].name.as_str(), p[0].display.as_str(), p[0].repo.as_str()),
+            ("org.mozilla.firefox", "Firefox", "flathub")
+        );
+        assert!(p[0].installed);
+        assert_eq!((p[1].display.as_str(), p[1].repo.as_str()), ("io.example.App", "fedora"));
+    }
+
+    #[test]
+    fn info_with_right_aligned_keys() {
+        let kv = parse_info("Firefox - Fast browser\n\n          ID: org.mozilla.firefox\n         Ref: app/org.mozilla.firefox\n");
+        assert_eq!(kv[0], (String::new(), "Firefox - Fast browser".into()));
+        assert_eq!(kv[1], ("ID".into(), "org.mozilla.firefox".into()));
+    }
+
+    #[test]
+    fn updates_output() {
+        let p =
+            parse_updates("org.mozilla.firefox\tFirefox\t134.0\tflathub\n", "org.mozilla.firefox\t133.0\n");
+        assert_eq!((p[0].version.as_str(), p[0].new_version.as_deref()), ("133.0", Some("134.0")));
+        assert_eq!(p[0].display, "Firefox");
+    }
+
+    #[test]
+    fn install_groups_by_remote() {
+        let a = Package::new(Source::Flatpak, "flathub", "a.A", "", "", false);
+        let b = Package::new(Source::Flatpak, "fedora", "b.B", "", "", false);
+        let c = Package::new(Source::Flatpak, "flathub", "c.C", "", "", false);
+        let cmds = install(&[a, b, c]);
+        assert_eq!(
+            cmds,
+            vec![
+                argv(&["flatpak", "install", "flathub", "a.A", "c.C"], []),
+                argv(&["flatpak", "install", "fedora", "b.B"], [])
+            ]
+        );
+    }
 }

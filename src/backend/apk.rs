@@ -17,9 +17,12 @@ fn installed_set() -> HashSet<String> {
 
 /// `apk search -v`: "neovim-0.12.2-r1 - Vim-fork focused on ..."
 pub fn search(_b: &Backends, q: &str) -> Vec<Package> {
-    let installed = installed_set();
     let args = ["search", "-v"].into_iter().chain(q.split_whitespace());
-    let pkgs = output("apk", args)
+    parse_search(&output("apk", args), &installed_set())
+}
+
+fn parse_search(out: &str, installed: &HashSet<String>) -> Vec<Package> {
+    let pkgs = out
         .lines()
         .filter_map(|l| {
             let (pkgver, desc) = l.split_once(" - ")?;
@@ -33,10 +36,14 @@ pub fn search(_b: &Backends, q: &str) -> Vec<Package> {
 
 /// Packages in /etc/apk/world (what the user asked for).
 pub fn installed(_b: &Backends) -> Vec<Package> {
+    let versions = output("apk", ["info", "-v"]);
+    parse_world(&std::fs::read_to_string("/etc/apk/world").unwrap_or_default(), &versions)
+}
+
+fn parse_world(world: &str, info_v: &str) -> Vec<Package> {
     let versions: std::collections::HashMap<String, String> =
-        output("apk", ["info", "-v"]).lines().map(|l| split_pkgver(l.trim())).collect();
-    std::fs::read_to_string("/etc/apk/world")
-        .unwrap_or_default()
+        info_v.lines().map(|l| split_pkgver(l.trim())).collect();
+    world
         .split_whitespace()
         .map(|w| w.split(['<', '>', '=', '~', '@']).next().unwrap_or(w).to_string())
         .filter(|n| !n.is_empty())
@@ -53,7 +60,10 @@ pub fn installed(_b: &Backends) -> Vec<Package> {
 /// https://neovim.io/
 /// ```
 pub fn details(_b: &Backends, p: &Package) -> Vec<(String, String)> {
-    let out = output("apk", ["info", "-a", &p.name]);
+    parse_info(&output("apk", ["info", "-a", &p.name]))
+}
+
+fn parse_info(out: &str) -> Vec<(String, String)> {
     let mut v = Vec::new();
     let mut key: Option<String> = None;
     let mut first = true;
@@ -94,8 +104,11 @@ pub fn remove(b: &Backends, pkgs: &[Package]) -> Cmds {
 
 /// `apk version -l '<'`: "name-oldver   <  newver"
 pub fn updates(_b: &Backends) -> Vec<Package> {
-    output("apk", ["version", "-l", "<"])
-        .lines()
+    parse_version(&output("apk", ["version", "-l", "<"]))
+}
+
+fn parse_version(out: &str) -> Vec<Package> {
+    out.lines()
         .filter_map(|l| {
             let f: Vec<&str> = l.split_whitespace().collect();
             if f.len() != 3 || f[1] != "<" {
@@ -113,4 +126,60 @@ pub fn update(b: &Backends, pkgs: &[Package]) -> Cmds {
 
 pub fn full_update(b: &Backends) -> Cmds {
     vec![b.sudo(&["apk", "update"], []), b.sudo(&["apk", "upgrade"], [])]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pkgver_split() {
+        assert_eq!(split_pkgver("py3-foo-1.2.3-r0"), ("py3-foo".into(), "1.2.3-r0".into()));
+        assert_eq!(split_pkgver("neovim-0.12.2-r1"), ("neovim".into(), "0.12.2-r1".into()));
+        assert_eq!(split_pkgver("odd"), ("odd".into(), String::new()));
+    }
+
+    #[test]
+    fn search_output() {
+        let out = "fzf-neovim-0.75.0-r0 - fzf vim plugin for neovim\n\
+                   neovim-0.12.2-r1 - Vim-fork focused on extensibility and agility\n";
+        let p = parse_search(out, &HashSet::from(["neovim".to_string()]));
+        assert_eq!(p.len(), 2);
+        assert_eq!(
+            (p[1].name.as_str(), p[1].version.as_str(), p[1].installed),
+            ("neovim", "0.12.2-r1", true)
+        );
+    }
+
+    #[test]
+    fn world_with_constraints() {
+        let world = "alpine-baselayout\nbusybox>=1.36\nfoo@testing\n";
+        let info = "alpine-baselayout-3.8.0-r0\nbusybox-1.37.0-r12\n";
+        let p = parse_world(world, info);
+        assert_eq!(
+            p.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            ["alpine-baselayout", "busybox", "foo"]
+        );
+        assert_eq!(p[1].version, "1.37.0-r12");
+    }
+
+    #[test]
+    fn info_blocks() {
+        let out =
+            "neovim-0.12.2-r1 description:\nVim-fork\n\nneovim-0.12.2-r1 webpage:\nhttps://neovim.io/\n\n\
+                   neovim-0.12.2-r1 depends on:\nlua5.1-lpeg\ntree-sitter-c\n";
+        let kv = parse_info(out);
+        assert_eq!(kv[0], ("Webpage".into(), "https://neovim.io/".into()), "description is skipped");
+        assert_eq!(kv[1], ("Depends on".into(), "lua5.1-lpeg".into()));
+        assert_eq!(kv[2], (String::new(), "tree-sitter-c".into()));
+    }
+
+    #[test]
+    fn version_output() {
+        let out = "Installed:                                Available:\nmusl-1.2.5-r9   <  1.2.5-r10\n";
+        let p = parse_version(out);
+        assert_eq!(p.len(), 1);
+        assert_eq!((p[0].name.as_str(), p[0].version.as_str()), ("musl", "1.2.5-r9"));
+        assert_eq!(p[0].new_version.as_deref(), Some("1.2.5-r10"));
+    }
 }

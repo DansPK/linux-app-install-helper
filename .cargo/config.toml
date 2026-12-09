@@ -1,0 +1,4 @@
+# Keep dependency versions compatible with package.rust-version (1.74)
+# when running `cargo update`.
+[resolver]
+incompatible-rust-versions = "fallback"

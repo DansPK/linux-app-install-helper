@@ -1,14 +1,14 @@
 mod backend;
 mod ui;
 
-use backend::{Backends, Package, Source};
+use backend::{Backends, Job, Package, Source};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::widgets::ListState;
 use ratatui::DefaultTerminal;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::process::Command;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
@@ -90,14 +90,35 @@ pub struct Confirm {
 pub struct Status {
     pub text: String,
     pub error: bool,
+    pub at: Instant,
+}
+
+impl Status {
+    /// Messages fade after a while; errors stay a bit longer.
+    pub fn visible(&self) -> bool {
+        self.at.elapsed() < Duration::from_secs(if self.error { 12 } else { 5 })
+    }
 }
 
 enum Msg {
     /// Full replacement of the list (installed view).
-    Results { gen: u64, pkgs: Vec<Package> },
+    Results {
+        gen: u64,
+        pkgs: Vec<Package>,
+        errors: Vec<String>,
+    },
     /// Results from one search source; merged as they arrive.
-    Partial { gen: u64, pkgs: Vec<Package> },
-    Details { key: String, info: Vec<(String, String)> },
+    Partial {
+        gen: u64,
+        source: Source,
+        pkgs: Vec<Package>,
+        errors: Vec<String>,
+    },
+    Details {
+        key: String,
+        info: Vec<(String, String)>,
+        errors: Vec<String>,
+    },
     /// Result of the quiet update check done at startup.
     UpdateCount(usize),
 }
@@ -111,6 +132,8 @@ enum Action {
 pub struct App {
     pub backends: Backends,
     pub query: String,
+    /// Cursor position in `query`, in characters.
+    pub cursor: usize,
     pub focus: Focus,
     pub view: View,
     pub filter: Filter,
@@ -120,6 +143,8 @@ pub struct App {
     pub details: HashMap<String, Vec<(String, String)>>,
     pub detail_scroll: u16,
     pub loading: bool,
+    /// How many results the sources returned before capping the list.
+    pub found: usize,
     pub status: Option<Status>,
     pub confirm: Option<Confirm>,
     pub show_help: bool,
@@ -127,6 +152,8 @@ pub struct App {
     pub marked: Vec<Package>,
     pending: HashSet<String>,
     gen: u64,
+    /// Shared copy of `gen` so background commands for old work get killed.
+    live_gen: Arc<AtomicU64>,
     /// Generation the current `results` belong to.
     results_gen: u64,
     /// Search sources still running for the current generation.
@@ -148,6 +175,7 @@ impl App {
         let (tx, rx) = mpsc::channel();
         let mut app = App {
             backends,
+            cursor: initial_query.chars().count(),
             query: initial_query,
             focus: Focus::Search,
             view: View::Search,
@@ -158,12 +186,14 @@ impl App {
             details: HashMap::new(),
             detail_scroll: 0,
             loading: false,
+            found: 0,
             status: None,
             confirm: None,
             show_help: false,
             marked: Vec::new(),
             pending: HashSet::new(),
             gen: 0,
+            live_gen: Arc::new(AtomicU64::new(0)),
             results_gen: 0,
             searching: 0,
             query_dirty: None,
@@ -175,18 +205,7 @@ impl App {
             tx,
             rx,
         };
-        // Check for updates in the background so the tab can show a count.
-        let (b, tx) = (app.backends.clone(), app.tx.clone());
-        thread::spawn(move || {
-            let n = thread::scope(|sc| {
-                let jobs: Vec<_> = backend::search_sources(&b)
-                    .into_iter()
-                    .map(|src| { let b = &b; sc.spawn(move || backend::updates_source(b, src).len()) })
-                    .collect();
-                jobs.into_iter().map(|j| j.join().unwrap_or(0)).sum()
-            });
-            let _ = tx.send(Msg::UpdateCount(n));
-        });
+        app.spawn_update_count();
         if !app.query.is_empty() {
             app.start_search();
             app.focus = Focus::List;
@@ -208,14 +227,46 @@ impl App {
     }
 
     pub fn selected(&self) -> Option<&Package> {
-        self.list_state
-            .selected()
-            .and_then(|i| self.visible.get(i))
-            .map(|&j| &self.results[j])
+        self.list_state.selected().and_then(|i| self.visible.get(i)).map(|&j| &self.results[j])
     }
 
     fn set_status(&mut self, text: impl Into<String>, error: bool) {
-        self.status = Some(Status { text: text.into(), error });
+        self.status = Some(Status { text: text.into(), error, at: Instant::now() });
+    }
+
+    /// Show the first error from a background job, if any.
+    fn show_errors(&mut self, what: &str, errors: &[String]) {
+        if let Some(e) = errors.first() {
+            let more =
+                if errors.len() > 1 { format!(" (+{} more)", errors.len() - 1) } else { String::new() };
+            self.set_status(format!("{what}: {e}{more}"), true);
+        }
+    }
+
+    /// Start new background work; everything still running for older
+    /// work is cancelled.
+    fn bump_gen(&mut self) -> u64 {
+        self.gen += 1;
+        self.live_gen.store(self.gen, Ordering::SeqCst);
+        self.gen
+    }
+
+    /// Count available updates in the background so the tab can show it.
+    fn spawn_update_count(&self) {
+        let (b, tx) = (self.backends.clone(), self.tx.clone());
+        thread::spawn(move || {
+            let n = thread::scope(|sc| {
+                let jobs: Vec<_> = backend::search_sources(&b)
+                    .into_iter()
+                    .map(|src| {
+                        let b = &b;
+                        sc.spawn(move || backend::updates_source(b, src).len())
+                    })
+                    .collect();
+                jobs.into_iter().map(|j| j.join().unwrap_or(0)).sum()
+            });
+            let _ = tx.send(Msg::UpdateCount(n));
+        });
     }
 
     // ---- background work -------------------------------------------------
@@ -224,7 +275,7 @@ impl App {
         self.query_dirty = None;
         let q = self.query.trim().to_string();
         self.last_searched = q.clone();
-        self.gen += 1;
+        self.bump_gen();
         if q.chars().count() < MIN_QUERY {
             self.loading = false;
             self.results.clear();
@@ -236,25 +287,26 @@ impl App {
         self.loading = true;
         for source in sources {
             let (gen, b, tx, q) = (self.gen, self.backends.clone(), self.tx.clone(), q.clone());
+            let job = Job::new(&self.live_gen);
             thread::spawn(move || {
-                let pkgs = backend::search_source(&b, source, &q);
-                let _ = tx.send(Msg::Partial { gen, pkgs });
+                let (pkgs, errors) = backend::within(Some(job), || backend::search_source(&b, source, &q));
+                let _ = tx.send(Msg::Partial { gen, source, pkgs, errors });
             });
         }
     }
 
     fn load_installed(&mut self) {
-        self.gen += 1;
+        let gen = self.bump_gen();
         self.loading = true;
-        let (gen, b, tx) = (self.gen, self.backends.clone(), self.tx.clone());
+        let (b, tx, job) = (self.backends.clone(), self.tx.clone(), Job::new(&self.live_gen));
         thread::spawn(move || {
-            let pkgs = backend::installed(&b);
-            let _ = tx.send(Msg::Results { gen, pkgs });
+            let (pkgs, errors) = backend::within(Some(job), || backend::installed(&b));
+            let _ = tx.send(Msg::Results { gen, pkgs, errors });
         });
     }
 
     fn load_updates(&mut self) {
-        self.gen += 1;
+        self.bump_gen();
         self.results.clear();
         self.refilter();
         let sources = backend::search_sources(&self.backends);
@@ -262,9 +314,10 @@ impl App {
         self.loading = true;
         for source in sources {
             let (gen, b, tx) = (self.gen, self.backends.clone(), self.tx.clone());
+            let job = Job::new(&self.live_gen);
             thread::spawn(move || {
-                let pkgs = backend::updates_source(&b, source);
-                let _ = tx.send(Msg::Partial { gen, pkgs });
+                let (pkgs, errors) = backend::within(Some(job), || backend::updates_source(&b, source));
+                let _ = tx.send(Msg::Partial { gen, source, pkgs, errors });
             });
         }
     }
@@ -280,25 +333,30 @@ impl App {
     fn tick(&mut self) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
-                Msg::Results { gen, pkgs } if gen == self.gen => {
+                Msg::Results { gen, pkgs, errors } if gen == self.gen => {
                     self.loading = false;
                     self.results_gen = gen;
+                    self.found = pkgs.len();
                     self.results = pkgs;
+                    self.show_errors("Couldn't list installed apps", &errors);
                     self.refilter();
                     self.restore_selection(None, true);
                 }
-                Msg::Partial { gen, pkgs } if gen == self.gen => {
+                Msg::Partial { gen, source, pkgs, errors } if gen == self.gen => {
                     self.searching = self.searching.saturating_sub(1);
                     self.loading = self.searching > 0;
+                    self.show_errors(source.label(), &errors);
                     // Keep the cursor on the same package if the user moved it.
                     let keep = match self.list_state.selected() {
                         Some(i) if i > 0 && self.results_gen == gen => self.selected().map(|p| p.key()),
                         _ => None,
                     };
                     if self.results_gen == gen {
+                        self.found += pkgs.len();
                         self.results.extend(pkgs);
                     } else {
                         self.results_gen = gen;
+                        self.found = pkgs.len();
                         self.results = pkgs;
                     }
                     if self.view == View::Search {
@@ -318,16 +376,18 @@ impl App {
                         self.update_count = Some(n);
                     }
                 }
-                Msg::Details { key, info } => {
+                Msg::Details { key, mut info, errors } => {
                     self.pending.remove(&key);
+                    if info.is_empty() {
+                        // "!" rows are drawn as errors in the details pane.
+                        info = errors.into_iter().map(|e| ("!".to_string(), e)).collect();
+                    }
                     self.details.insert(key, info);
                 }
             }
         }
 
-        if self.view == View::Search
-            && self.query_dirty.is_some_and(|t| t.elapsed() >= SEARCH_DEBOUNCE)
-        {
+        if self.view == View::Search && self.query_dirty.is_some_and(|t| t.elapsed() >= SEARCH_DEBOUNCE) {
             self.start_search();
         }
 
@@ -338,8 +398,8 @@ impl App {
                     self.pending.insert(key.clone());
                     let (b, tx) = (self.backends.clone(), self.tx.clone());
                     thread::spawn(move || {
-                        let info = backend::details(&b, &p);
-                        let _ = tx.send(Msg::Details { key, info });
+                        let (info, errors) = backend::within(None, || backend::details(&b, &p));
+                        let _ = tx.send(Msg::Details { key, info, errors });
                     });
                 }
             }
@@ -434,7 +494,8 @@ impl App {
         self.results = r;
         self.view = next;
 
-        self.gen += 1; // ignore anything still in flight
+        self.bump_gen(); // cancel anything still in flight
+        self.cursor = self.query.chars().count();
         self.loading = false;
         self.searching = 0;
         self.query_dirty = None;
@@ -560,9 +621,8 @@ impl App {
         for slot in &mut self.saved {
             slot.1.clear();
         }
-        if c.kind == ActionKind::Update || c.kind == ActionKind::Remove {
-            self.update_count = None;
-        }
+        self.update_count = None;
+        self.spawn_update_count();
         if let Some(p) = self.selected() {
             self.reselect = Some((p.key(), self.list_state.selected().unwrap_or(0)));
         }
@@ -620,31 +680,62 @@ impl App {
                 if self.query.is_empty() {
                     return Action::Quit;
                 }
-                self.query.clear();
-                self.on_query_changed();
+                self.edit_query(|q, _| {
+                    q.clear();
+                    0
+                });
             }
-            KeyCode::Backspace => {
-                self.query.pop();
-                self.on_query_changed();
-            }
-            KeyCode::Char('u') if ctrl => {
-                self.query.clear();
-                self.on_query_changed();
-            }
-            KeyCode::Char('w') if ctrl => {
-                let trimmed = self.query.trim_end().len();
-                self.query.truncate(trimmed);
-                let cut = self.query.rfind(char::is_whitespace).map_or(0, |i| i + 1);
-                self.query.truncate(cut);
-                self.on_query_changed();
-            }
-            KeyCode::Char(c) if !ctrl => {
-                self.query.push(c);
-                self.on_query_changed();
-            }
+            KeyCode::Left => self.cursor = self.cursor.saturating_sub(1),
+            KeyCode::Right => self.cursor = (self.cursor + 1).min(self.query.chars().count()),
+            KeyCode::Home => self.cursor = 0,
+            KeyCode::End => self.cursor = self.query.chars().count(),
+            KeyCode::Char('a') if ctrl => self.cursor = 0,
+            KeyCode::Char('e') if ctrl => self.cursor = self.query.chars().count(),
+            KeyCode::Backspace => self.edit_query(|q, c| {
+                if c > 0 {
+                    q.remove(byte_index(q, c - 1));
+                    c - 1
+                } else {
+                    c
+                }
+            }),
+            KeyCode::Delete => self.edit_query(|q, c| {
+                if c < q.chars().count() {
+                    q.remove(byte_index(q, c));
+                }
+                c
+            }),
+            // Delete everything before the cursor.
+            KeyCode::Char('u') if ctrl => self.edit_query(|q, c| {
+                q.replace_range(..byte_index(q, c), "");
+                0
+            }),
+            // Delete the word before the cursor.
+            KeyCode::Char('w') if ctrl => self.edit_query(|q, c| {
+                let end = byte_index(q, c);
+                let head = q[..end].trim_end();
+                let start = head.rfind(char::is_whitespace).map_or(0, |i| i + 1);
+                let removed = q[start..end].chars().count();
+                q.replace_range(start..end, "");
+                c - removed
+            }),
+            KeyCode::Char(c) if !ctrl => self.edit_query(|q, cur| {
+                q.insert(byte_index(q, cur), c);
+                cur + 1
+            }),
             _ => {}
         }
         Action::None
+    }
+
+    /// Change the query with `f(query, cursor) -> new cursor`.
+    fn edit_query(&mut self, f: impl FnOnce(&mut String, usize) -> usize) {
+        let before = self.query.clone();
+        let cursor = self.cursor.min(self.query.chars().count());
+        self.cursor = f(&mut self.query, cursor);
+        if self.query != before {
+            self.on_query_changed();
+        }
     }
 
     fn on_list_key(&mut self, k: KeyEvent) -> Action {
@@ -656,9 +747,7 @@ impl App {
             KeyCode::Char('G') | KeyCode::End => self.move_sel(isize::MAX / 2),
             KeyCode::Char('/') | KeyCode::Char('s') => self.focus = Focus::Search,
             KeyCode::Char('i') => self.prepare(ActionKind::Install),
-            KeyCode::Char('r') | KeyCode::Char('x') | KeyCode::Delete => {
-                self.prepare(ActionKind::Remove)
-            }
+            KeyCode::Char('r') | KeyCode::Char('x') | KeyCode::Delete => self.prepare(ActionKind::Remove),
             KeyCode::Enter if self.view == View::Updates => self.prepare(ActionKind::Update),
             KeyCode::Char('u') => self.prepare(ActionKind::Update),
             KeyCode::Char('U') => self.prepare_update_all(),
@@ -689,6 +778,11 @@ impl App {
         }
         Action::None
     }
+}
+
+/// Byte offset of the `chars`-th character of `s`.
+fn byte_index(s: &str, chars: usize) -> usize {
+    s.char_indices().nth(chars).map_or(s.len(), |(i, _)| i)
 }
 
 /// Leave the TUI, run a command in the real terminal (so sudo can ask for a
@@ -727,6 +821,10 @@ fn run_external(terminal: &mut DefaultTerminal, cmds: &[Vec<String>]) -> io::Res
 
     enable_raw_mode()?;
     execute!(io::stdout(), EnterAlternateScreen)?;
+    // Drop keys typed while the command ran so they don't trigger actions.
+    while event::poll(Duration::ZERO)? {
+        let _ = event::read()?;
+    }
     terminal.clear()?;
     Ok(ok)
 }
@@ -788,8 +886,21 @@ fn main() -> io::Result<()> {
     // In the TUI itself Ctrl-C arrives as a key press (raw mode).
     let _ = signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::new(AtomicBool::new(false)));
 
-    let mut terminal = ratatui::init();
+    use std::io::IsTerminal;
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        eprintln!("laih needs an interactive terminal.");
+        std::process::exit(1);
+    }
+    let mut terminal = match ratatui::try_init() {
+        Ok(t) => t,
+        Err(e) => {
+            ratatui::restore();
+            eprintln!("Couldn't start the terminal UI: {e}");
+            std::process::exit(1);
+        }
+    };
     let result = run(&mut terminal, backends, args.join(" "));
+    backend::shutdown();
     ratatui::restore();
     result
 }

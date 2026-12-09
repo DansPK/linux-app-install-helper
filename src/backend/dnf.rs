@@ -67,8 +67,11 @@ pub(crate) fn rpm_versions() -> std::collections::HashMap<String, String> {
 }
 
 pub fn updates(_b: &Backends) -> Vec<Package> {
-    let current = rpm_versions();
     let out = output("dnf", ["repoquery", "-q", "--upgrades", "--qf", "%{name}|%{evr}\n"]);
+    parse_upgrades(&out, &rpm_versions())
+}
+
+fn parse_upgrades(out: &str, current: &std::collections::HashMap<String, String>) -> Vec<Package> {
     let pkgs = out
         .lines()
         .filter_map(|l| {
@@ -87,4 +90,51 @@ pub fn update(b: &Backends, pkgs: &[Package]) -> Cmds {
 
 pub fn full_update(b: &Backends) -> Cmds {
     vec![b.sudo(&["dnf", "upgrade"], [])]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repoquery_dnf5_and_dnf4() {
+        // dnf5: one line each, newest version last, duplicates per version.
+        let dnf5 = "neovim-qt|0.2.20-1.fc45|Qt GUI for Neovim\n\
+                    neovim|0.12.5-1.fc45|Vim-fork focused on extensibility and agility\n\
+                    neovim|0.12.6-1.fc45|Vim-fork focused on extensibility and agility\n";
+        let p = parse_qf(dnf5, |n| n == "neovim");
+        assert_eq!(p.len(), 2);
+        assert_eq!((p[1].name.as_str(), p[1].version.as_str()), ("neovim", "0.12.6-1.fc45"));
+        assert!(p[1].installed && !p[0].installed);
+        // dnf4: blank lines in between, epoch in the version.
+        let dnf4 = "vim-X11|2:8.2.2637-43.el9_9|GVim\n\nvim-X11|2:8.2.2637-44.el9_9|GVim\n\n";
+        let p = parse_qf(dnf4, |_| false);
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].version, "2:8.2.2637-44.el9_9");
+    }
+
+    #[test]
+    fn summary_may_contain_separator() {
+        let p = parse_qf("foo|1.0-1|does this | and that\n", |_| false);
+        assert_eq!(p[0].description, "does this | and that");
+    }
+
+    #[test]
+    fn upgrades_output() {
+        let current = std::collections::HashMap::from([("curl".to_string(), "8.21.0-8.fc45".to_string())]);
+        let p = parse_upgrades("curl|8.21.0-12.fc45\n\ncurl|8.21.0-12.fc45\n", &current);
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].version, "8.21.0-8.fc45");
+        assert_eq!(p[0].new_version.as_deref(), Some("8.21.0-12.fc45"));
+    }
+
+    #[test]
+    fn info_continuation_lines() {
+        let out = "Available packages\nName           : neovim\nVersion        : 0.12.6\n\
+                   Description    : Neovim is a refactor\n               : of Vim.\n";
+        let kv = parse_kv(out, &["Name"]);
+        assert_eq!(kv[0], (String::new(), "Available packages".into()));
+        assert_eq!(kv[1], ("Version".into(), "0.12.6".into()));
+        assert_eq!(kv[3], (String::new(), "of Vim.".into()));
+    }
 }

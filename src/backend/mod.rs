@@ -9,14 +9,16 @@ mod apt;
 mod dnf;
 mod flatpak;
 mod pacman;
+mod run;
 mod snap;
 mod xbps;
 mod yum;
 mod zypper;
 
 use std::collections::HashSet;
-use std::ffi::OsStr;
-use std::process::{Command, Stdio};
+
+pub(crate) use run::output;
+pub use run::{shutdown, within, Job};
 
 /// Max number of search results kept (AUR / apt can return thousands).
 const MAX_RESULTS: usize = 500;
@@ -215,28 +217,27 @@ impl Backends {
     }
 }
 
+/// Backends for tests: the given manager, yay, flatpak + snap, via sudo.
+#[cfg(test)]
+pub(crate) fn test_backends(native: Native) -> Backends {
+    Backends {
+        native: Some(native),
+        aur_helper: (native == Native::Pacman).then(|| "yay".to_string()),
+        flatpak: true,
+        snap: true,
+        checkupdates: true,
+        root_cmd: vec!["sudo".to_string()],
+        distro: "Test".into(),
+        tumbleweed: false,
+    }
+}
+
 // ---- helpers shared by the modules ----------------------------------------
 
 pub fn which(cmd: &str) -> bool {
     std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).any(|d| d.join(cmd).is_file()))
         .unwrap_or(false)
-}
-
-/// Run a command quietly and return its stdout (ANSI colors stripped).
-pub(crate) fn output<I, S>(cmd: &str, args: I) -> String
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<OsStr>,
-{
-    Command::new(cmd)
-        .args(args)
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .map(|o| strip_ansi(&String::from_utf8_lossy(&o.stdout)))
-        .unwrap_or_default()
 }
 
 fn strip_ansi(s: &str) -> String {
@@ -273,11 +274,7 @@ pub(crate) fn regex_escape(s: &str) -> String {
 }
 
 pub(crate) fn lines_set(s: &str) -> HashSet<String> {
-    s.lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(str::to_string)
-        .collect()
+    s.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect()
 }
 
 pub(crate) fn argv(parts: &[&str], rest: impl IntoIterator<Item = String>) -> Vec<String> {
@@ -442,11 +439,7 @@ pub fn details(b: &Backends, p: &Package) -> Vec<(String, String)> {
 
 fn split(pkgs: &[Package]) -> (Vec<Package>, Vec<Package>, Vec<Package>) {
     let of = |f: fn(Source) -> bool| pkgs.iter().filter(|p| f(p.source)).cloned().collect::<Vec<_>>();
-    (
-        of(|s| matches!(s, Source::Repo | Source::Aur)),
-        of(|s| s == Source::Flatpak),
-        of(|s| s == Source::Snap),
-    )
+    (of(|s| matches!(s, Source::Repo | Source::Aur)), of(|s| s == Source::Flatpak), of(|s| s == Source::Snap))
 }
 
 /// Commands that install all `pkgs`, grouped so each tool runs once.
@@ -531,4 +524,128 @@ pub fn full_update_cmds(b: &Backends) -> Cmds {
         cmds.push(b.sudo(&["snap", "refresh"], []));
     }
     cmds
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pkg(source: Source, name: &str) -> Package {
+        Package::new(source, "r", name, "1", "", false)
+    }
+
+    #[test]
+    fn ranking_prefers_exact_then_prefix_then_repo() {
+        let mut v = vec![
+            pkg(Source::Aur, "firefox"),
+            pkg(Source::Repo, "firefox-esr"),
+            pkg(Source::Repo, "librewolf-firefox"),
+            pkg(Source::Repo, "firefox"),
+            pkg(Source::Flatpak, "firefox"),
+        ];
+        sort_results(&mut v, "Firefox");
+        let order: Vec<(Source, &str)> = v.iter().map(|p| (p.source, p.name.as_str())).collect();
+        assert_eq!(
+            order,
+            [
+                (Source::Repo, "firefox"),
+                (Source::Flatpak, "firefox"),
+                (Source::Aur, "firefox"),
+                (Source::Repo, "firefox-esr"),
+                (Source::Repo, "librewolf-firefox"),
+            ]
+        );
+    }
+
+    #[test]
+    fn results_are_capped() {
+        let mut v: Vec<Package> =
+            (0..MAX_RESULTS + 50).map(|i| pkg(Source::Repo, &format!("p{i}"))).collect();
+        sort_results(&mut v, "p");
+        assert_eq!(v.len(), MAX_RESULTS);
+    }
+
+    #[test]
+    fn dedupe_keeps_last() {
+        let mut a = pkg(Source::Repo, "x");
+        a.version = "1".into();
+        let mut b = pkg(Source::Repo, "x");
+        b.version = "2".into();
+        let d = dedupe(vec![a, pkg(Source::Repo, "y"), b]);
+        assert_eq!(d.len(), 2);
+        assert_eq!((d[0].name.as_str(), d[0].version.as_str()), ("x", "2"));
+    }
+
+    #[test]
+    fn parse_kv_skips_keys_with_their_continuations() {
+        let kv =
+            parse_kv("Name : foo\nDescription : one\n    two\nURL : https://x\n", &["Name", "Description"]);
+        assert_eq!(kv, vec![("URL".to_string(), "https://x".to_string())]);
+    }
+
+    #[test]
+    fn regex_is_escaped() {
+        assert_eq!(regex_escape("c++"), "c\\+\\+");
+    }
+
+    #[test]
+    fn root_prefix() {
+        let mut b = test_backends(Native::Apt);
+        assert_eq!(
+            b.sudo(&["apt", "install"], ["vim".to_string()]),
+            argv(&["sudo", "apt", "install", "vim"], [])
+        );
+        b.root_cmd = vec!["doas".into()];
+        assert_eq!(b.sudo(&["apk", "add"], [])[0], "doas");
+        b.root_cmd.clear();
+        assert_eq!(b.sudo(&["apt", "update"], []), argv(&["apt", "update"], []));
+    }
+
+    #[test]
+    fn mixed_install_runs_each_tool_once() {
+        let b = test_backends(Native::Apt);
+        let mut flat = pkg(Source::Flatpak, "org.x.App");
+        flat.repo = "flathub".into();
+        let pkgs = [pkg(Source::Repo, "vim"), flat, pkg(Source::Repo, "git"), pkg(Source::Snap, "firefox")];
+        let cmds = install_cmds(&b, &pkgs).unwrap();
+        assert_eq!(
+            cmds,
+            vec![
+                argv(&["sudo", "apt", "install", "vim", "git"], []),
+                argv(&["flatpak", "install", "flathub", "org.x.App"], []),
+                argv(&["sudo", "snap", "install", "firefox"], []),
+            ]
+        );
+    }
+
+    #[test]
+    fn aur_without_helper_is_an_error() {
+        let mut b = test_backends(Native::Pacman);
+        b.aur_helper = None;
+        assert!(install_cmds(&b, &[pkg(Source::Aur, "yay-bin")]).is_err());
+    }
+
+    #[test]
+    fn partial_upgrade_note_only_on_arch() {
+        let up = Package::update(Source::Repo, "r", "vim", "1", "2");
+        let (_, note) = update_cmds(&test_backends(Native::Pacman), std::slice::from_ref(&up));
+        assert!(note.is_some());
+        let (cmds, note) = update_cmds(&test_backends(Native::Dnf), &[up]);
+        assert!(note.is_none());
+        assert_eq!(cmds, vec![argv(&["sudo", "dnf", "upgrade", "vim"], [])]);
+    }
+
+    #[test]
+    fn full_update_covers_everything() {
+        let cmds = full_update_cmds(&test_backends(Native::Apt));
+        assert_eq!(
+            cmds,
+            vec![
+                argv(&["sudo", "apt", "update"], []),
+                argv(&["sudo", "apt", "upgrade"], []),
+                argv(&["flatpak", "update"], []),
+                argv(&["sudo", "snap", "refresh"], []),
+            ]
+        );
+    }
 }

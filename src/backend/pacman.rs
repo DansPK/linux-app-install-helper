@@ -51,9 +51,14 @@ pub fn aur_search(b: &Backends, q: &str) -> Vec<Package> {
 /// Explicitly installed packages; foreign ones are labelled AUR.
 pub fn installed(_b: &Backends) -> Vec<Package> {
     let foreign = lines_set(&output("pacman", ["-Qqm"]));
+    parse_qi(&output("pacman", ["-Qie"]), &foreign)
+}
+
+/// Parse `pacman -Qi` blocks (Name / Version / Description).
+fn parse_qi(out: &str, foreign: &HashSet<String>) -> Vec<Package> {
     let mut pkgs = Vec::new();
     let mut cur: Option<Package> = None;
-    for line in output("pacman", ["-Qie"]).lines().chain(std::iter::once("")) {
+    for line in out.lines().chain(std::iter::once("")) {
         if line.trim().is_empty() {
             pkgs.extend(cur.take());
             continue;
@@ -160,5 +165,85 @@ pub fn full_update(b: &Backends) -> Cmds {
         // The helper's -Syu also covers every AUR update.
         Some(h) => vec![argv(&[h, "-Syu"], [])],
         None => vec![b.sudo(&["pacman", "-Syu"], [])],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_output() {
+        let out = "extra/firefox 161.0.1-1 [installed]\n    Fast, Private & Safe Web Browser\n\
+                   extra/firefox-esr 140.5.0-1\n    Standalone web browser\n";
+        let installed = HashSet::from(["firefox".to_string()]);
+        let p = parse_ss(out, Source::Repo, &installed);
+        assert_eq!(p.len(), 2);
+        assert_eq!(
+            (p[0].repo.as_str(), p[0].name.as_str(), p[0].version.as_str()),
+            ("extra", "firefox", "161.0.1-1")
+        );
+        assert_eq!(p[0].description, "Fast, Private & Safe Web Browser");
+        assert!(p[0].installed && !p[1].installed);
+    }
+
+    #[test]
+    fn aur_search_output() {
+        let out = "aur/firefox-bin 162.0-1 (+120 3.21) [Out-of-date]\n    Standalone web browser\n";
+        let p = parse_ss(out, Source::Aur, &HashSet::new());
+        assert_eq!(
+            (p[0].source, p[0].name.as_str(), p[0].version.as_str()),
+            (Source::Aur, "firefox-bin", "162.0-1")
+        );
+    }
+
+    #[test]
+    fn installed_output() {
+        let out = "Name            : 7zip\nVersion         : 26.06-1\nDescription     : File archiver\n\
+                   Architecture    : x86_64\n\nName            : yay-bin\nVersion         : 13.1.0-1\n\
+                   Description     : AUR helper\n";
+        let foreign = HashSet::from(["yay-bin".to_string()]);
+        let p = parse_qi(out, &foreign);
+        assert_eq!(p.len(), 2);
+        assert_eq!(
+            (p[0].name.as_str(), p[0].version.as_str(), p[0].source),
+            ("7zip", "26.06-1", Source::Repo)
+        );
+        assert_eq!(p[0].description, "File archiver");
+        assert_eq!((p[1].source, p[1].repo.as_str()), (Source::Aur, "aur"));
+    }
+
+    #[test]
+    fn update_output() {
+        let out =
+            "brave-bin 1:1.100.62-1 -> 1:1.101.63-1\nelectron45-bin 45.6.2-1 -> 45.7.0-1\n:: junk line\n";
+        let p = parse_updates(out, Source::Repo);
+        assert_eq!(p.len(), 2);
+        assert_eq!(p[0].version, "1:1.100.62-1");
+        assert_eq!(p[0].new_version.as_deref(), Some("1:1.101.63-1"));
+    }
+
+    #[test]
+    fn repo_updates_force_full_upgrade() {
+        let b = test_backends(Native::Pacman);
+        let repo = Package::update(Source::Repo, "local", "glibc", "1", "2");
+        let aur = Package::update(Source::Aur, "aur", "yay-bin", "1", "2");
+        assert_eq!(update(&b, &[repo, aur.clone()]), vec![vec!["yay".to_string(), "-Syu".to_string()]]);
+        assert_eq!(update(&b, &[aur]), vec![argv(&["yay", "-S", "aur/yay-bin"], [])]);
+    }
+
+    #[test]
+    fn install_uses_helper_only_with_aur() {
+        let b = test_backends(Native::Pacman);
+        let repo = Package::new(Source::Repo, "extra", "firefox", "", "", false);
+        let aur = Package::new(Source::Aur, "aur", "yay-bin", "", "", false);
+        assert_eq!(
+            install(&b, std::slice::from_ref(&repo)),
+            vec![argv(&["sudo", "pacman", "-S", "--needed", "extra/firefox"], [])]
+        );
+        assert_eq!(
+            install(&b, &[repo, aur]),
+            vec![argv(&["yay", "-S", "--needed", "extra/firefox", "aur/yay-bin"], [])]
+        );
     }
 }

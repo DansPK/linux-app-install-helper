@@ -13,8 +13,11 @@ fn split_pkgver(s: &str) -> (String, String) {
 
 /// `xbps-query -l`: "ii pkgver   description" -> name -> (version, description)
 fn installed_map() -> HashMap<String, (String, String)> {
-    output("xbps-query", ["-l"])
-        .lines()
+    parse_list(&output("xbps-query", ["-l"]))
+}
+
+fn parse_list(out: &str) -> HashMap<String, (String, String)> {
+    out.lines()
         .filter_map(|l| {
             let mut f = l.trim().splitn(3, char::is_whitespace);
             let (_state, pkgver) = (f.next()?, f.next()?);
@@ -26,8 +29,11 @@ fn installed_map() -> HashMap<String, (String, String)> {
 
 /// `xbps-query -Rs`: "[*] neovim-0.12.7_1   Fork of Vim ..." ([*] = installed)
 pub fn search(_b: &Backends, q: &str) -> Vec<Package> {
-    output("xbps-query", ["-Rs", q])
-        .lines()
+    parse_search(&output("xbps-query", ["-Rs", q]))
+}
+
+fn parse_search(out: &str) -> Vec<Package> {
+    out.lines()
         .filter_map(|l| {
             let installed = l.starts_with("[*]");
             let rest = l.get(3..)?.trim();
@@ -66,9 +72,11 @@ pub fn remove(b: &Backends, pkgs: &[Package]) -> Cmds {
 
 /// Dry run of an update: "pkgver update arch repo ..." lines.
 pub fn updates(_b: &Backends) -> Vec<Package> {
-    let current = installed_map();
-    output("xbps-install", ["-un"])
-        .lines()
+    parse_updates(&output("xbps-install", ["-un"]), &installed_map())
+}
+
+fn parse_updates(out: &str, current: &HashMap<String, (String, String)>) -> Vec<Package> {
+    out.lines()
         .filter_map(|l| {
             let f: Vec<&str> = l.split_whitespace().collect();
             if f.len() < 2 || f[1] != "update" {
@@ -87,4 +95,36 @@ pub fn update(b: &Backends, pkgs: &[Package]) -> Cmds {
 
 pub fn full_update(b: &Backends) -> Cmds {
     vec![b.sudo(&["xbps-install", "-Su"], [])]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_output() {
+        let out = "[-] bob-4.1.7_1            Version manager for neovim\n\
+                   [*] neovim-0.12.7_1        Fork of Vim aiming to improve user experience\n";
+        let p = parse_search(out);
+        assert_eq!(p.len(), 2);
+        assert_eq!((p[1].name.as_str(), p[1].version.as_str(), p[1].installed), ("neovim", "0.12.7_1", true));
+        assert_eq!(p[0].description, "Version manager for neovim");
+        assert!(!p[0].installed);
+    }
+
+    #[test]
+    fn list_and_updates() {
+        let list = parse_list(
+            "ii acl-2.4.0_1                      Access Control List\n\
+                               ii libssl3-3.5.9_1                  OpenSSL\n",
+        );
+        assert_eq!(list["acl"], ("2.4.0_1".into(), "Access Control List".into()));
+        let out =
+            "libssl3-3.5.10_1 update x86_64 https://repo-default.voidlinux.org/current 1065048 444175\n\
+                   other-1_1 install x86_64 repo 1 1\n";
+        let p = parse_updates(out, &list);
+        assert_eq!(p.len(), 1, "only updates, not new installs");
+        assert_eq!((p[0].name.as_str(), p[0].version.as_str()), ("libssl3", "3.5.9_1"));
+        assert_eq!(p[0].new_version.as_deref(), Some("3.5.10_1"));
+    }
 }
