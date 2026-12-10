@@ -19,6 +19,7 @@ fn source_color(s: Source) -> Color {
         Source::Aur => Color::Magenta,
         Source::Flatpak => Color::Cyan,
         Source::Snap => Color::LightGreen,
+        Source::Brew => Color::Yellow,
     }
 }
 
@@ -47,7 +48,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     draw_footer(f, footer, app);
 
     if let Some(c) = &app.confirm {
-        draw_confirm(f, c);
+        draw_confirm(f, c, app);
     }
     if app.show_help {
         draw_help(f);
@@ -261,10 +262,15 @@ fn draw_details(f: &mut Frame, area: Rect, app: &mut App) {
                     lines.push(Line::from(Span::styled(format!("⚠ {v}"), Style::new().fg(Color::Red))));
                     continue;
                 }
+                let value = if k == "Checksums" {
+                    Span::styled(v.clone(), Style::new().fg(check_color(v)))
+                } else {
+                    Span::raw(v.clone())
+                };
                 lines.push(Line::from(vec![
                     Span::styled(format!("{k:<w$}"), Style::new().fg(MUTED)),
                     Span::raw("  "),
-                    Span::raw(v.clone()),
+                    value,
                 ]));
             }
         }
@@ -351,12 +357,55 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
     Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h)
 }
 
-fn draw_confirm(f: &mut Frame, c: &Confirm) {
+/// What protects this download: the package manager's signature checks and,
+/// for AUR packages, the PKGBUILD's checksums.
+fn security_lines(c: &Confirm, app: &App) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let native = c.pkgs.is_empty() || c.pkgs.iter().any(|p| p.source != Source::Aur);
+    if app.trust_warnings.is_empty() {
+        if native {
+            lines.push(Line::from(Span::styled(
+                "🔒 Signatures and checksums are verified by the package manager",
+                Style::new().fg(Color::Green),
+            )));
+        }
+    } else {
+        for w in &app.trust_warnings {
+            lines.push(Line::from(Span::styled(format!("⚠ {w}"), Style::new().fg(Color::Red))));
+        }
+    }
+    for p in c.pkgs.iter().filter(|p| p.source == Source::Aur) {
+        let check = app
+            .details
+            .get(&p.key())
+            .and_then(|d| d.iter().find(|(k, _)| k == "Checksums"))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| "checking…".into());
+        lines.push(Line::from(vec![
+            Span::styled(format!("AUR {}: ", p.name), Style::new().fg(source_color(p.source))),
+            Span::styled(check.clone(), Style::new().fg(check_color(&check))),
+        ]));
+    }
+    lines
+}
+
+/// Green / yellow / red for "✓ …" / "⚠ …" / "✗ …" texts.
+fn check_color(v: &str) -> Color {
+    match v.chars().next() {
+        Some('✓') => Color::Green,
+        Some('⚠' | '?') => Color::Yellow,
+        Some('✗') => Color::Red,
+        _ => MUTED,
+    }
+}
+
+fn draw_confirm(f: &mut Frame, c: &Confirm, app: &App) {
     const MAX_ROWS: usize = 12;
     let (verb, color) = match c.kind {
         ActionKind::Install => ("Install", ACCENT),
         ActionKind::Remove => ("Remove", Color::Red),
         ActionKind::Update => ("Update", Color::Green),
+        ActionKind::Verify => ("Verify", ACCENT),
     };
 
     let title = match c.pkgs.len() {
@@ -389,7 +438,7 @@ fn draw_confirm(f: &mut Frame, c: &Confirm) {
         let why = match c.kind {
             ActionKind::Install => "already installed",
             ActionKind::Remove => "not installed",
-            ActionKind::Update => "no update available",
+            ActionKind::Update | ActionKind::Verify => "no update available",
         };
         lines.push(Line::from(Span::styled(
             format!("  ({} marked app(s) skipped: {why})", c.skipped),
@@ -400,16 +449,24 @@ fn draw_confirm(f: &mut Frame, c: &Confirm) {
         lines.push(Line::default());
         lines.push(Line::from(Span::styled(note.clone(), Style::new().fg(Color::Yellow))));
     }
+    if c.kind != ActionKind::Remove {
+        lines.push(Line::default());
+        lines.extend(security_lines(c, app));
+    }
     lines.push(Line::default());
-    for cmd in &c.cmds {
+    for cmd in c.commands() {
         lines.push(Line::from(Span::styled(format!("$ {}", cmd.join(" ")), Style::new().fg(MUTED))));
     }
     lines.push(Line::default());
+    let (auto, auto_color) = if c.auto { ("on", Color::Green) } else { ("off", MUTED) };
     lines.push(Line::from(vec![
         Span::styled("y", Style::new().fg(Color::Green).bold()),
         Span::raw(" yes    "),
         Span::styled("n", Style::new().fg(Color::Red).bold()),
-        Span::raw(" no"),
+        Span::raw(" no    "),
+        Span::styled("a", Style::new().fg(ACCENT).bold()),
+        Span::raw(" auto-answer prompts: "),
+        Span::styled(auto, Style::new().fg(auto_color).bold()),
     ]));
 
     let width = 72u16;
@@ -443,8 +500,9 @@ fn draw_help(f: &mut Frame) {
         ("  i / r", "install / remove marked (or selected)"),
         ("  c", "clear all marks"),
         ("  u / U", "update marked or selected / update all"),
+        ("  v", "verify installed files (checksums)"),
         ("  / or s", "back to search box"),
-        ("  f or 1-5", "filter by source"),
+        ("  f or 1-6", "filter by source"),
         ("  R", "refresh / re-check updates"),
         ("  q / esc", "quit"),
         ("", ""),
@@ -453,6 +511,10 @@ fn draw_help(f: &mut Frame) {
         ("  pgup / pgdn", "scroll details"),
         ("  ctrl-f", "cycle source filter"),
         ("  ctrl-c", "quit"),
+        ("", ""),
+        ("Confirm popup", ""),
+        ("  y / n", "go ahead / cancel"),
+        ("  a", "auto-answer the package manager's prompts"),
     ];
     let area = centered(f.area(), 56, rows.len() as u16 + 4);
     f.render_widget(Clear, area);

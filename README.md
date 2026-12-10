@@ -24,7 +24,7 @@ Run it with `laih` (or the full name `linux-app-install-helper`).
 
 ## Features
 
-- **Search as you type** across your distro's repositories, the AUR, Flatpak and Snap,
+- **Search as you type** across your distro's repositories, the AUR, Flatpak, Snap and Homebrew,
   merged into one ranked list. Fast sources show up first; slower ones join as they arrive.
 - **App details**: description, version, size, dependencies, homepage and more.
 - **Install and remove**, one app or many at once: mark them with `space`, then install
@@ -34,6 +34,14 @@ Run it with `laih` (or the full name `linux-app-install-helper`).
 - **Installed tab**: browse and filter what you have installed.
 - **Safe by design**: every action asks first and shows the exact command, then runs it
   in your terminal so you see the output and type your own password.
+- **No repeated yes/no questions**: after you confirm in laih, the package manager's
+  own prompts are answered for you (`--noconfirm`, `-y`…), and laih returns by itself
+  when the command succeeds. Press `a` in the confirm popup to switch this off.
+- **Tamper checks**: the confirm popup tells you whether your package manager verifies
+  signatures and checksums, and warns about settings that turn this off (for example
+  `SigLevel = Never`, `[trusted=yes]` or `gpgcheck=0`). For AUR packages it downloads the
+  PKGBUILD and shows whether its source files are pinned by checksums. Press `v` to
+  check installed files against the checksums recorded by the package manager.
 - **Robust**: slow or stuck commands time out, searches for an old query are cancelled
   as you type, failures are shown instead of silently returning nothing, and nothing
   keeps running after you quit.
@@ -54,6 +62,7 @@ The system package manager is detected automatically.
 | `xbps`               | Void Linux                                     |
 | `flatpak`            | any distro with Flatpak installed              |
 | `snap`               | any distro with snapd installed                |
+| `brew`               | any distro with [Homebrew](https://brew.sh) installed (formulae; runs as your user, never with sudo) |
 
 To force a specific manager, set `LAIH_PM`, e.g. `LAIH_PM=apt laih`.
 
@@ -99,6 +108,7 @@ This installs to `/usr/bin`. Remove it with `sudo pacman -R linux-app-install-he
 ```sh
 laih            # open the app
 laih firefox    # open it and search for "firefox" right away
+laih --ask      # let the package manager ask its own yes/no questions
 laih --help
 ```
 
@@ -119,8 +129,10 @@ Start typing to search. `✓` marks installed apps and `●` marks apps you've s
 | `u` | (Updates tab) update marked apps (or the selected one) |
 | `U` | update everything |
 | `c` | clear all marks |
+| `v` | verify the files of marked (or the selected) installed apps |
+| `a` | (confirm popup) turn auto-answering of prompts on or off |
 | `tab` / `shift-tab` | switch between Search, Installed and Updates |
-| `f`, `1`–`5`, `ctrl-f` | filter by source (all / repo / aur / flatpak / snap) |
+| `f`, `1`–`6`, `ctrl-f` | filter by source (all / repo / aur / flatpak / snap / brew) |
 | `/` | back to the search box |
 | `pgup` / `pgdn` | scroll the details pane |
 | `R` | refresh / re-check for updates |
@@ -140,11 +152,24 @@ Notes for some distros:
 - **Arch**: updates are checked with `checkupdates` (from `pacman-contrib`) when it's
   installed, so the check is fresh and safe without root. Arch doesn't support updating
   single repo packages (partial upgrades), so updating any repo package runs a full
-  `yay -Syu` / `sudo pacman -Syu`. AUR, Flatpak and Snap apps can be updated one by one.
+  `yay -Syu` / `sudo pacman -Syu`. AUR, Flatpak, Snap and Homebrew apps can be updated one by one.
 - **Debian / Ubuntu**: the update list comes from the package lists of your last
   `apt update`. "Update everything" (`U`) runs `apt update` first.
 - **openSUSE Tumbleweed**: "update everything" uses `zypper dup`, as recommended for
   rolling releases.
+- **Tamper checks**: your package manager already refuses packages whose signature or
+  checksum is wrong. laih reads its config (`/etc/pacman.conf`, apt sources and
+  `apt.conf.d`, dnf/yum/zypper repo files, Flatpak remotes) and warns in the confirm
+  popup when a setting lets unsigned packages in. AUR packages are built from
+  user-submitted PKGBUILDs: laih fetches the PKGBUILD and reports whether each
+  downloaded file has a checksum (`✓`), is a git source (normal for `-git` packages),
+  is not checked (`SKIP`, `⚠`) or has no checksums at all (`✗`). Note that
+  auto-answering also skips the AUR helper's PKGBUILD review; use `laih --ask` if you
+  review PKGBUILDs before building.
+- **Verify** (`v`) runs `pacman -Qkk`, `dpkg --verify`, `rpm -V`, `xbps-pkgdb` or
+  `apk audit` and lists every file that no longer matches its package.
+- **Homebrew**: found on your `PATH` or in `/home/linuxbrew/.linuxbrew`. Brew checks the
+  sha256 of every download itself. "Update everything" runs `brew update` and `brew upgrade`.
 - If `sudo` isn't installed but `doas` is, `doas` is used. When run as root, no prefix
   is added.
 
@@ -166,7 +191,8 @@ The code is organized as:
 - `src/main.rs`: app state, keys and the event loop
 - `src/ui.rs`: drawing (built with [ratatui](https://ratatui.rs))
 - `src/backend/`: one module per package manager (`pacman.rs`, `apt.rs`, `dnf.rs`,
-  `yum.rs`, `zypper.rs`, `apk.rs`, `xbps.rs`, `flatpak.rs`, `snap.rs`)
+  `yum.rs`, `zypper.rs`, `apk.rs`, `xbps.rs`, `flatpak.rs`, `snap.rs`, `brew.rs`)
+- `src/backend/trust.rs`: auto-answering prompts, signature/checksum checks and verify
 - `src/backend/run.rs`: runs commands with a timeout and cancellation, and collects errors
 
 Adding a package manager means writing one module with the same small set of

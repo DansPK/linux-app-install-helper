@@ -46,6 +46,7 @@ pub enum Filter {
     Aur,
     Flatpak,
     Snap,
+    Brew,
 }
 
 impl Filter {
@@ -56,6 +57,7 @@ impl Filter {
             Filter::Aur => "aur",
             Filter::Flatpak => "flatpak",
             Filter::Snap => "snap",
+            Filter::Brew => "brew",
         }
     }
 
@@ -66,6 +68,7 @@ impl Filter {
             Filter::Aur => s == Source::Aur,
             Filter::Flatpak => s == Source::Flatpak,
             Filter::Snap => s == Source::Snap,
+            Filter::Brew => s == Source::Brew,
         }
     }
 }
@@ -75,6 +78,8 @@ pub enum ActionKind {
     Install,
     Remove,
     Update,
+    /// Check installed files against the package manager's checksums.
+    Verify,
 }
 
 pub struct Confirm {
@@ -85,6 +90,19 @@ pub struct Confirm {
     pub cmds: Vec<Vec<String>>,
     /// Extra explanation shown in the confirm popup.
     pub note: Option<String>,
+    /// Answer the package manager's own yes/no prompts automatically.
+    pub auto: bool,
+}
+
+impl Confirm {
+    /// The commands as they will run, with auto-yes flags if enabled.
+    pub fn commands(&self) -> Vec<Vec<String>> {
+        if self.auto {
+            backend::auto_yes(&self.cmds)
+        } else {
+            self.cmds.clone()
+        }
+    }
 }
 
 pub struct Status {
@@ -166,13 +184,18 @@ pub struct App {
     pub update_count: Option<usize>,
     /// Query and results of each view while it is not shown.
     saved: [(String, Vec<Package>); 3],
+    /// Answer yes/no prompts of the package manager automatically.
+    pub auto_yes: bool,
+    /// Ways the system accepts unsigned / unchecked packages (empty = fine).
+    pub trust_warnings: Vec<String>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
 }
 
 impl App {
-    fn new(backends: Backends, initial_query: String) -> Self {
+    fn new(backends: Backends, initial_query: String, auto_yes: bool) -> Self {
         let (tx, rx) = mpsc::channel();
+        let trust_warnings = backend::trust_warnings(&backends);
         let mut app = App {
             backends,
             cursor: initial_query.chars().count(),
@@ -202,6 +225,8 @@ impl App {
             reselect: None,
             update_count: None,
             saved: Default::default(),
+            auto_yes,
+            trust_warnings,
             tx,
             rx,
         };
@@ -221,6 +246,7 @@ impl App {
                 Source::Aur => Filter::Aur,
                 Source::Flatpak => Filter::Flatpak,
                 Source::Snap => Filter::Snap,
+                Source::Brew => Filter::Brew,
             });
         }
         f
@@ -393,16 +419,21 @@ impl App {
 
         if self.sel_changed.elapsed() >= DETAILS_DEBOUNCE {
             if let Some(p) = self.selected().cloned() {
-                let key = p.key();
-                if !self.details.contains_key(&key) && !self.pending.contains(&key) {
-                    self.pending.insert(key.clone());
-                    let (b, tx) = (self.backends.clone(), self.tx.clone());
-                    thread::spawn(move || {
-                        let (info, errors) = backend::within(None, || backend::details(&b, &p));
-                        let _ = tx.send(Msg::Details { key, info, errors });
-                    });
-                }
+                self.request_details(p);
             }
+        }
+    }
+
+    /// Load the details of `p` in the background unless known or loading.
+    fn request_details(&mut self, p: Package) {
+        let key = p.key();
+        if !self.details.contains_key(&key) && !self.pending.contains(&key) {
+            self.pending.insert(key.clone());
+            let (b, tx) = (self.backends.clone(), self.tx.clone());
+            thread::spawn(move || {
+                let (info, errors) = backend::within(None, || backend::details(&b, &p));
+                let _ = tx.send(Msg::Details { key, info, errors });
+            });
         }
     }
 
@@ -549,7 +580,7 @@ impl App {
         }
         let wanted = |p: &Package| match kind {
             ActionKind::Install => !p.installed,
-            ActionKind::Remove | ActionKind::Update => p.installed,
+            ActionKind::Remove | ActionKind::Update | ActionKind::Verify => p.installed,
         };
         let total = targets.len();
         let pkgs: Vec<Package> = targets.into_iter().filter(wanted).collect();
@@ -568,10 +599,10 @@ impl App {
                 Err(e) => return self.set_status(e, true),
             },
             ActionKind::Remove => backend::remove_cmds(&self.backends, &pkgs),
-            ActionKind::Update => unreachable!(),
+            ActionKind::Update | ActionKind::Verify => unreachable!(),
         };
         let skipped = total - pkgs.len();
-        self.confirm = Some(Confirm { kind, pkgs, skipped, cmds, note: None });
+        self.ask(Confirm { kind, pkgs, skipped, cmds, note: None, auto: self.auto_yes });
     }
 
     /// Update the marked apps from the Updates tab, or the selected one.
@@ -589,26 +620,77 @@ impl App {
         }
         let skipped = if self.marked.is_empty() { 0 } else { self.marked.len() - pkgs.len() };
         let (cmds, note) = backend::update_cmds(&self.backends, &pkgs);
-        self.confirm = Some(Confirm { kind: ActionKind::Update, pkgs, skipped, cmds, note });
+        self.ask(Confirm { kind: ActionKind::Update, pkgs, skipped, cmds, note, auto: self.auto_yes });
     }
 
     /// Full system update: system packages plus all Flatpak apps / snaps.
     fn prepare_update_all(&mut self) {
         let pkgs = if self.view == View::Updates { self.results.clone() } else { Vec::new() };
         let cmds = backend::full_update_cmds(&self.backends);
-        self.confirm = Some(Confirm { kind: ActionKind::Update, pkgs, skipped: 0, cmds, note: None });
+        self.ask(Confirm {
+            kind: ActionKind::Update,
+            pkgs,
+            skipped: 0,
+            cmds,
+            note: None,
+            auto: self.auto_yes,
+        });
+    }
+
+    /// Show the confirm popup, fetching the details of AUR packages so their
+    /// checksum check shows up in it.
+    fn ask(&mut self, c: Confirm) {
+        for p in c.pkgs.iter().filter(|p| p.source == Source::Aur && c.kind != ActionKind::Remove) {
+            self.request_details(p.clone());
+        }
+        self.confirm = Some(c);
+    }
+
+    /// Check the files of the marked (or selected) installed packages.
+    fn prepare_verify(&mut self) -> Action {
+        let pkgs: Vec<Package> = if self.marked.is_empty() {
+            self.selected().cloned().into_iter().collect()
+        } else {
+            self.marked.clone()
+        };
+        let pkgs: Vec<Package> = pkgs.into_iter().filter(|p| p.installed).collect();
+        if pkgs.is_empty() {
+            self.set_status("Only installed apps can be verified", false);
+            return Action::None;
+        }
+        match backend::verify_cmds(&self.backends, &pkgs) {
+            Ok(cmds) => Action::Run(Confirm {
+                kind: ActionKind::Verify,
+                pkgs,
+                skipped: 0,
+                cmds,
+                note: None,
+                auto: false,
+            }),
+            Err(e) => {
+                self.set_status(e, false);
+                Action::None
+            }
+        }
     }
 
     fn after_run(&mut self, c: &Confirm, ok: bool) {
-        let verb = match c.kind {
-            ActionKind::Install => "Installed",
-            ActionKind::Remove => "Removed",
-            ActionKind::Update => "Updated",
-        };
         let what = match c.pkgs.as_slice() {
             [] => "the system".to_string(),
             [p] => p.display.clone(),
             many => format!("{} apps", many.len()),
+        };
+        let verb = match c.kind {
+            ActionKind::Install => "Installed",
+            ActionKind::Remove => "Removed",
+            ActionKind::Update => "Updated",
+            ActionKind::Verify => {
+                return if ok {
+                    self.set_status(format!("✓ Files of {what} match their checksums"), false)
+                } else {
+                    self.set_status(format!("Some files of {what} differ from the package"), true)
+                };
+            }
         };
         if ok {
             self.set_status(format!("{verb} {what}"), false);
@@ -640,9 +722,15 @@ impl App {
             self.show_help = false;
             return Action::None;
         }
-        if let Some(c) = self.confirm.take() {
+        if let Some(mut c) = self.confirm.take() {
             if matches!(k.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
                 return Action::Run(c);
+            }
+            if k.code == KeyCode::Char('a') {
+                self.auto_yes = !self.auto_yes;
+                c.auto = self.auto_yes;
+                self.confirm = Some(c);
+                return Action::None;
             }
             self.set_status("Cancelled", false);
             return Action::None;
@@ -751,6 +839,7 @@ impl App {
             KeyCode::Enter if self.view == View::Updates => self.prepare(ActionKind::Update),
             KeyCode::Char('u') => self.prepare(ActionKind::Update),
             KeyCode::Char('U') => self.prepare_update_all(),
+            KeyCode::Char('v') => return self.prepare_verify(),
             KeyCode::Enter => {
                 let install = if self.marked.is_empty() {
                     self.selected().is_some_and(|p| !p.installed)
@@ -768,7 +857,7 @@ impl App {
                 }
             }
             KeyCode::Char('f') => self.cycle_filter(),
-            KeyCode::Char(c @ '1'..='5') => self.set_filter(c as usize - '1' as usize),
+            KeyCode::Char(c @ '1'..='6') => self.set_filter(c as usize - '1' as usize),
             KeyCode::Char('R') => {
                 self.details.clear();
                 self.refresh();
@@ -787,7 +876,34 @@ fn byte_index(s: &str, chars: usize) -> usize {
 
 /// Leave the TUI, run a command in the real terminal (so sudo can ask for a
 /// password and the output is visible), then come back.
-fn run_external(terminal: &mut DefaultTerminal, cmds: &[Vec<String>]) -> io::Result<bool> {
+/// Run a verify command, showing its output. dpkg, rpm, apk and xbps only
+/// print problems (and dpkg exits 0 anyway), so any output means a failed
+/// check; pacman prints a summary and has a reliable exit code.
+fn run_verify(argv: &[String]) -> io::Result<std::process::ExitStatus> {
+    use std::io::BufRead;
+    use std::os::unix::process::ExitStatusExt;
+    let mut child = Command::new(&argv[0]).args(&argv[1..]).stdout(std::process::Stdio::piped()).spawn()?;
+    let mut problems = 0;
+    if let Some(out) = child.stdout.take() {
+        for line in io::BufReader::new(out).lines() {
+            let line = line?;
+            println!("{line}");
+            problems += usize::from(!line.trim().is_empty());
+        }
+    }
+    let status = child.wait()?;
+    let summary_tool = argv.iter().any(|a| a == "pacman");
+    Ok(if status.success() && problems > 0 && !summary_tool {
+        ExitStatusExt::from_raw(1 << 8)
+    } else {
+        status
+    })
+}
+
+/// After a successful run it goes back by itself unless `always_wait`; after
+/// a failure it waits for Enter so the error can be read.
+fn run_external(terminal: &mut DefaultTerminal, cmds: &[Vec<String>], verify: bool) -> io::Result<bool> {
+    let always_wait = verify;
     use ratatui::crossterm::{
         cursor::Show,
         execute,
@@ -799,7 +915,8 @@ fn run_external(terminal: &mut DefaultTerminal, cmds: &[Vec<String>]) -> io::Res
     let mut ok = true;
     for argv in cmds {
         println!("\n\x1b[1;34m::\x1b[0m \x1b[1m{}\x1b[0m\n", argv.join(" "));
-        ok = match Command::new(&argv[0]).args(&argv[1..]).status() {
+        let result = if verify { run_verify(argv) } else { Command::new(&argv[0]).args(&argv[1..]).status() };
+        ok = match result {
             Ok(s) => s.success(),
             Err(e) => {
                 eprintln!("failed to run {}: {e}", argv[0]);
@@ -810,14 +927,50 @@ fn run_external(terminal: &mut DefaultTerminal, cmds: &[Vec<String>]) -> io::Res
             break;
         }
     }
-    if ok {
-        print!("\n\x1b[32mDone.\x1b[0m Press Enter to go back...");
-    } else {
-        print!("\n\x1b[31mSomething went wrong.\x1b[0m Press Enter to go back...");
+    if verify {
+        if ok {
+            print!("\n\x1b[32m✓ Every file matches the checksum its package recorded.\x1b[0m");
+        } else {
+            print!(
+                "\n\x1b[33mThe files listed above differ from their package.\x1b[0m Edited config \
+                 files are normal; changed programs or libraries are not:\nreinstall the package \
+                 to restore them."
+            );
+        }
     }
-    io::stdout().flush()?;
-    let mut line = String::new();
-    io::stdin().read_line(&mut line)?;
+    if ok && !always_wait {
+        print!("\n\x1b[32mDone.\x1b[0m Going back in 3s (any key: now, s: stay)...");
+        io::stdout().flush()?;
+        enable_raw_mode()?;
+        let mut stay = false;
+        let start = std::time::Instant::now();
+        while let Some(left) = Duration::from_secs(3).checked_sub(start.elapsed()) {
+            if event::poll(left)? {
+                if let Event::Key(k) = event::read()? {
+                    if k.kind == KeyEventKind::Press {
+                        stay = k.code == KeyCode::Char('s');
+                        break;
+                    }
+                }
+            }
+        }
+        if stay {
+            disable_raw_mode()?;
+            print!("\r\n\x1b[32mDone.\x1b[0m Press Enter to go back...");
+            io::stdout().flush()?;
+            io::stdin().read_line(&mut String::new())?;
+        }
+    } else {
+        if verify {
+            print!("\n\nPress Enter to go back...");
+        } else if ok {
+            print!("\n\x1b[32mDone.\x1b[0m Press Enter to go back...");
+        } else {
+            print!("\n\x1b[31mSomething went wrong.\x1b[0m Press Enter to go back...");
+        }
+        io::stdout().flush()?;
+        io::stdin().read_line(&mut String::new())?;
+    }
 
     enable_raw_mode()?;
     execute!(io::stdout(), EnterAlternateScreen)?;
@@ -829,8 +982,13 @@ fn run_external(terminal: &mut DefaultTerminal, cmds: &[Vec<String>]) -> io::Res
     Ok(ok)
 }
 
-fn run(terminal: &mut DefaultTerminal, backends: Backends, initial_query: String) -> io::Result<()> {
-    let mut app = App::new(backends, initial_query);
+fn run(
+    terminal: &mut DefaultTerminal,
+    backends: Backends,
+    initial_query: String,
+    auto_yes: bool,
+) -> io::Result<()> {
+    let mut app = App::new(backends, initial_query, auto_yes);
     loop {
         terminal.draw(|f| ui::draw(f, &mut app))?;
         if event::poll(Duration::from_millis(50))? {
@@ -840,7 +998,7 @@ fn run(terminal: &mut DefaultTerminal, backends: Backends, initial_query: String
                         Action::None => {}
                         Action::Quit => return Ok(()),
                         Action::Run(c) => {
-                            let ok = run_external(terminal, &c.cmds)?;
+                            let ok = run_external(terminal, &c.commands(), c.kind == ActionKind::Verify)?;
                             app.after_run(&c, ok);
                         }
                     }
@@ -854,15 +1012,21 @@ fn run(terminal: &mut DefaultTerminal, backends: Backends, initial_query: String
 const USAGE: &str = "\
 linux-app-install-helper (laih) - search, install, update and remove apps on Linux
 
-Usage: laih [QUERY]
+Usage: laih [--ask] [QUERY]
+
+  --ask   let the package manager ask its own yes/no questions
+          (default: answered for you after laih's confirm popup;
+          also toggled with 'a' in that popup, or LAIH_ASK=1)
 
 Package managers: pacman (+ yay/paru for the AUR), apt, dnf, yum, zypper,
-apk and xbps, plus Flatpak and Snap. The system one is detected
+apk and xbps, plus Flatpak, Snap and Homebrew. The system one is detected
 automatically; set LAIH_PM=apt (etc.) to force one.
 Press ? inside the app for key bindings.";
 
 fn main() -> io::Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let ask = args.iter().any(|a| a == "--ask") || std::env::var_os("LAIH_ASK").is_some_and(|v| v != "0");
+    args.retain(|a| a != "--ask");
     match args.first().map(String::as_str) {
         Some("-h" | "--help") => {
             println!("{USAGE}");
@@ -877,7 +1041,7 @@ fn main() -> io::Result<()> {
     let backends = Backends::detect();
     if !backends.any() {
         eprintln!(
-            "No supported package manager found (pacman, apt, dnf, yum, zypper, apk, xbps, flatpak, snap)."
+            "No supported package manager found (pacman, apt, dnf, yum, zypper, apk, xbps, flatpak, snap, brew)."
         );
         std::process::exit(1);
     }
@@ -899,7 +1063,7 @@ fn main() -> io::Result<()> {
             std::process::exit(1);
         }
     };
-    let result = run(&mut terminal, backends, args.join(" "));
+    let result = run(&mut terminal, backends, args.join(" "), !ask);
     backend::shutdown();
     ratatui::restore();
     result

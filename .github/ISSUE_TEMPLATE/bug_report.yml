@@ -1,0 +1,46 @@
+name: Bug report
+description: Something doesn't work as expected
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: laih version
+      description: Output of `laih --version`
+      placeholder: linux-app-install-helper 0.2.0
+    validations:
+      required: true
+  - type: input
+    id: distro
+    attributes:
+      label: Distro
+      placeholder: Arch Linux, Ubuntu 24.04, Fedora 43…
+    validations:
+      required: true
+  - type: checkboxes
+    id: managers
+    attributes:
+      label: Package managers involved
+      options:
+        - label: pacman / yay / paru (AUR)
+        - label: apt
+        - label: dnf / yum
+        - label: zypper
+        - label: apk
+        - label: xbps
+        - label: Flatpak
+        - label: Snap
+        - label: Homebrew
+  - type: textarea
+    id: output
+    attributes:
+      label: Error message or command output
+      description: Anything shown in red in laih, or printed by the package manager.
+      render: shell

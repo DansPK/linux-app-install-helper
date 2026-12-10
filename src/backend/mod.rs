@@ -6,11 +6,13 @@
 
 mod apk;
 mod apt;
+mod brew;
 mod dnf;
 mod flatpak;
 mod pacman;
 mod run;
 mod snap;
+mod trust;
 mod xbps;
 mod yum;
 mod zypper;
@@ -19,6 +21,7 @@ use std::collections::HashSet;
 
 pub(crate) use run::output;
 pub use run::{shutdown, within, Job};
+pub use trust::{auto_yes, verify_cmds, warnings as trust_warnings};
 
 /// Max number of search results kept (AUR / apt can return thousands).
 const MAX_RESULTS: usize = 500;
@@ -33,6 +36,8 @@ pub enum Source {
     Aur,
     Flatpak,
     Snap,
+    /// Homebrew formulae.
+    Brew,
 }
 
 impl Source {
@@ -42,6 +47,7 @@ impl Source {
             Source::Aur => "aur",
             Source::Flatpak => "flatpak",
             Source::Snap => "snap",
+            Source::Brew => "brew",
         }
     }
 }
@@ -160,6 +166,8 @@ pub struct Backends {
     pub aur_helper: Option<String>,
     pub flatpak: bool,
     pub snap: bool,
+    /// Path of the `brew` command, when Homebrew is installed.
+    pub brew: Option<String>,
     /// `checkupdates` (pacman-contrib) checks a fresh copy of the sync
     /// databases without root. Without it we fall back to `pacman -Qu`.
     pub checkupdates: bool,
@@ -199,6 +207,7 @@ impl Backends {
             aur_helper,
             flatpak: which("flatpak"),
             snap: which("snap"),
+            brew: brew::find(),
             checkupdates: which("checkupdates"),
             root_cmd,
             distro: field("NAME").unwrap_or_else(|| "Linux".into()),
@@ -208,7 +217,7 @@ impl Backends {
 
     /// Is there anything at all we can manage?
     pub fn any(&self) -> bool {
-        self.native.is_some() || self.flatpak || self.snap
+        self.native.is_some() || self.flatpak || self.snap || self.brew.is_some()
     }
 
     /// argv that runs as root: `sudo` + `args` + `rest`.
@@ -225,6 +234,7 @@ pub(crate) fn test_backends(native: Native) -> Backends {
         aur_helper: (native == Native::Pacman).then(|| "yay".to_string()),
         flatpak: true,
         snap: true,
+        brew: None,
         checkupdates: true,
         root_cmd: vec!["sudo".to_string()],
         distro: "Test".into(),
@@ -354,6 +364,9 @@ pub fn search_sources(b: &Backends) -> Vec<Source> {
     if b.snap {
         s.push(Source::Snap);
     }
+    if b.brew.is_some() {
+        s.push(Source::Brew);
+    }
     s
 }
 
@@ -372,6 +385,7 @@ pub fn search_source(b: &Backends, source: Source, query: &str) -> Vec<Package> 
         Source::Aur => pacman::aur_search(b, query),
         Source::Flatpak => flatpak::search(query),
         Source::Snap => snap::search(query),
+        Source::Brew => brew::search(b, query),
     }
 }
 
@@ -402,7 +416,8 @@ fn rank(p: &Package, q: &str) -> (u8, u8, usize, String) {
         Source::Repo => 0,
         Source::Flatpak => 1,
         Source::Snap => 2,
-        Source::Aur => 3,
+        Source::Brew => 3,
+        Source::Aur => 4,
     };
     (tier(&name).min(tier(&display)), src, name.len(), name)
 }
@@ -413,6 +428,9 @@ pub fn installed(b: &Backends) -> Vec<Package> {
         Some(n) => native!(n, installed(b)),
         None => Vec::new(),
     };
+    if b.brew.is_some() {
+        pkgs.extend(brew::installed(b));
+    }
     if b.flatpak {
         pkgs.extend(flatpak::installed());
     }
@@ -431,10 +449,25 @@ pub fn details(b: &Backends, p: &Package) -> Vec<(String, String)> {
             Some(n) => native!(n, details(b, p)),
             None => Vec::new(),
         },
-        Source::Aur => pacman::details(b, p),
+        Source::Aur => {
+            let mut info = pacman::details(b, p);
+            // Fetched even when the helper fails, so the check is never silently missing.
+            info.insert(
+                0,
+                trust::aur_checksums(&p.name).unwrap_or_else(|| {
+                    ("Checksums".into(), "? couldn't download the PKGBUILD to check".into())
+                }),
+            );
+            info
+        }
         Source::Flatpak => flatpak::details(p),
         Source::Snap => snap::details(p),
+        Source::Brew => brew::details(b, p),
     }
+}
+
+fn of_source(pkgs: &[Package], s: Source) -> Vec<Package> {
+    pkgs.iter().filter(|p| p.source == s).cloned().collect()
 }
 
 fn split(pkgs: &[Package]) -> (Vec<Package>, Vec<Package>, Vec<Package>) {
@@ -454,6 +487,10 @@ pub fn install_cmds(b: &Backends, pkgs: &[Package]) -> Result<Cmds, String> {
     }
     cmds.extend(flatpak::install(&flat));
     cmds.extend(snap::install(b, &snaps));
+    let formulae = of_source(pkgs, Source::Brew);
+    if !formulae.is_empty() {
+        cmds.extend(brew::install(b, &formulae));
+    }
     Ok(cmds)
 }
 
@@ -470,6 +507,10 @@ pub fn remove_cmds(b: &Backends, pkgs: &[Package]) -> Cmds {
     if !snaps.is_empty() {
         cmds.push(b.sudo(&["snap", "remove"], names(&snaps)));
     }
+    let formulae = of_source(pkgs, Source::Brew);
+    if !formulae.is_empty() {
+        cmds.extend(brew::remove(b, &formulae));
+    }
     cmds
 }
 
@@ -483,6 +524,7 @@ pub fn updates_source(b: &Backends, source: Source) -> Vec<Package> {
         Source::Aur => pacman::aur_updates(b),
         Source::Flatpak => flatpak::updates(),
         Source::Snap => snap::updates(),
+        Source::Brew => brew::updates(b),
     }
 }
 
@@ -508,6 +550,10 @@ pub fn update_cmds(b: &Backends, pkgs: &[Package]) -> (Cmds, Option<String>) {
     if !snaps.is_empty() {
         cmds.push(b.sudo(&["snap", "refresh"], names(&snaps)));
     }
+    let formulae = of_source(pkgs, Source::Brew);
+    if !formulae.is_empty() {
+        cmds.extend(brew::update(b, &formulae));
+    }
     (cmds, note)
 }
 
@@ -522,6 +568,9 @@ pub fn full_update_cmds(b: &Backends) -> Cmds {
     }
     if b.snap {
         cmds.push(b.sudo(&["snap", "refresh"], []));
+    }
+    if b.brew.is_some() {
+        cmds.extend(brew::full_update(b));
     }
     cmds
 }

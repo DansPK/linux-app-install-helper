@@ -1,0 +1,14 @@
+name: Feature request
+description: Suggest an idea or a new package manager
+labels: [enhancement]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like laih to do?
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why would it help?
