@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Build linux-app-install-helper and install it to ~/.local/bin (no sudo).
+# Works on Linux and macOS.
 #   ./install.sh            install
 #   ./install.sh uninstall  remove
 set -euo pipefail
@@ -27,6 +28,7 @@ fi
 if ! command -v cargo >/dev/null; then
     echo "cargo (Rust) not found. Install Rust first, e.g.:" >&2
     echo "  Arch:            sudo pacman -S rust" >&2
+    echo "  macOS:           brew install rust" >&2
     echo "  Other distros:   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh" >&2
     exit 1
 fi
@@ -41,6 +43,6 @@ echo "Installed: $BIN_DIR/$NAME  (short command: $ALIAS)"
 case ":$PATH:" in
     *":$BIN_DIR:"*) ;;
     *) echo
-       echo "Note: $BIN_DIR is not in your PATH. Add this to ~/.bashrc (or your shell's rc):"
+       echo "Note: $BIN_DIR is not in your PATH. Add this to ~/.bashrc or ~/.zshrc (macOS):"
        echo "  export PATH=\"$BIN_DIR:\$PATH\"" ;;
 esac

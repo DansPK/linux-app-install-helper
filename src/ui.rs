@@ -74,7 +74,11 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
     f.render_widget(Line::from(spans), area);
 
     let b = &app.backends;
-    let pm = b.native.map(|n| n.name()).unwrap_or("no system package manager");
+    let pm = match (b.native, &b.brew) {
+        (Some(n), _) => n.name(),
+        (None, Some(_)) => "brew",
+        (None, None) => "no system package manager",
+    };
     let mut right = vec![Span::styled(format!("{} · {pm}   ", b.distro), Style::new().fg(MUTED))];
     for (i, flt) in app.available_filters().into_iter().enumerate() {
         if i > 0 {
@@ -174,7 +178,7 @@ fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
                         Style::new().fg(Color::Yellow).bold(),
                     ),
                     Span::styled(if p.installed { "✓ " } else { "  " }, Style::new().fg(Color::Green)),
-                    Span::styled(format!("{:<8}", p.source.label()), Style::new().fg(source_color(p.source))),
+                    Span::styled(format!("{:<8}", p.tag()), Style::new().fg(source_color(p.source))),
                     Span::styled(p.display.clone(), Style::new().bold()),
                     Span::raw("  "),
                 ]
@@ -417,7 +421,7 @@ fn draw_confirm(f: &mut Frame, c: &Confirm, app: &App) {
     for p in c.pkgs.iter().take(MAX_ROWS) {
         lines.push(Line::from(
             vec![
-                Span::styled(format!("  {:<8}", p.source.label()), Style::new().fg(source_color(p.source))),
+                Span::styled(format!("  {:<8}", p.tag()), Style::new().fg(source_color(p.source))),
                 Span::styled(p.display.clone(), Style::new().bold()),
                 Span::styled(format!("  {}", p.version), Style::new().fg(MUTED)),
             ]

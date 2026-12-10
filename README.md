@@ -3,8 +3,8 @@
 [![CI](https://github.com/DansPK/linux-app-install-helper/actions/workflows/ci.yml/badge.svg)](https://github.com/DansPK/linux-app-install-helper/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-A minimal terminal UI to **search, install, update and remove apps** on Linux, with
-one interface for every major package manager.
+A minimal terminal UI to **search, install, update and remove apps** on Linux and
+macOS, with one interface for every major package manager.
 
 Run it with `laih` (or the full name `linux-app-install-helper`).
 
@@ -62,7 +62,7 @@ The system package manager is detected automatically.
 | `xbps`               | Void Linux                                     |
 | `flatpak`            | any distro with Flatpak installed              |
 | `snap`               | any distro with snapd installed                |
-| `brew`               | any distro with [Homebrew](https://brew.sh) installed (formulae; runs as your user, never with sudo) |
+| `brew`               | **macOS** (formulae and casks, i.e. apps like Firefox or VS Code) and any Linux distro with [Homebrew](https://brew.sh) (formulae). Runs as your user, never with sudo |
 
 To force a specific manager, set `LAIH_PM`, e.g. `LAIH_PM=apt laih`.
 
@@ -74,13 +74,38 @@ Download the archive for your CPU (`x86_64` or `aarch64`) from the
 [Releases](https://github.com/DansPK/linux-app-install-helper/releases) page. The binary
 is static, so it runs on any distro:
 
+Download the matching `.sha256` file too, and check that the archive wasn't
+corrupted or tampered with before installing:
+
 ```sh
+sha256sum -c linux-app-install-helper-*-x86_64-unknown-linux-musl.sha256   # must say OK
 tar xf linux-app-install-helper-*-x86_64-unknown-linux-musl.tar.gz
 install -Dm755 linux-app-install-helper ~/.local/bin/linux-app-install-helper
 ln -sf linux-app-install-helper ~/.local/bin/laih
 ```
 
-### From source (any distro)
+### macOS
+
+Install [Homebrew](https://brew.sh) first; laih uses it to install apps. Then download
+the archive for your Mac from [Releases](https://github.com/DansPK/linux-app-install-helper/releases)
+(`aarch64-apple-darwin` for Apple Silicon M1/M2/M3/M4, `x86_64-apple-darwin` for Intel),
+plus its `.sha256` file:
+
+```sh
+cd ~/Downloads
+shasum -a 256 -c linux-app-install-helper-*-apple-darwin.sha256   # must say OK
+tar xf linux-app-install-helper-*-apple-darwin.tar.gz
+mkdir -p ~/.local/bin
+install -m755 linux-app-install-helper ~/.local/bin/linux-app-install-helper
+ln -sf linux-app-install-helper ~/.local/bin/laih
+```
+
+If you downloaded the archive with a browser, macOS may block the binary because it
+isn't signed by Apple. Allow it with
+`xattr -d com.apple.quarantine ~/.local/bin/linux-app-install-helper`.
+Building from source (below) works on macOS too (`brew install rust`).
+
+### From source (any distro or macOS)
 
 You need [Rust](https://www.rust-lang.org/tools/install) 1.74 or newer.
 

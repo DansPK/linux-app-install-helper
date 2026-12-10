@@ -43,3 +43,22 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.74
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --locked
+
+  macos:
+    name: macOS (build, test, live Homebrew test)
+    runs-on: macos-latest
+    steps:
+      # actions/checkout can't fetch from SHA-256 repositories, so check out with git.
+      - name: Checkout (SHA-256 repo)
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://github.com/${{ github.repository }}.git"
+          git fetch -q --depth 1 origin "${{ github.sha }}"
+          git checkout -q FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked
+      # Real brew commands: formula + cask search, details, checksums, updates.
+      - run: cargo test --locked -- --ignored live_brew
+      - run: cargo build --release --locked
+      - run: ./target/release/linux-app-install-helper --version

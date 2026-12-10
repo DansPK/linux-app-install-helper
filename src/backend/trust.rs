@@ -279,7 +279,7 @@ pub fn aur_checksums(name: &str) -> Option<(String, String)> {
 
 /// The string value of `"key":"…"` in a JSON text (no escapes needed for
 /// package names).
-fn json_str(json: &str, key: &str) -> Option<String> {
+pub(crate) fn json_str(json: &str, key: &str) -> Option<String> {
     let rest = &json[json.find(&format!("\"{key}\""))? + key.len() + 2..];
     let rest = rest.trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
     Some(rest[..rest.find('"')?].to_string()).filter(|s| !s.is_empty())

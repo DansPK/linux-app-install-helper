@@ -97,6 +97,15 @@ impl Package {
         p
     }
 
+    /// Short tag shown in lists: the source, or "cask" for Homebrew casks.
+    pub fn tag(&self) -> &'static str {
+        if self.source == Source::Brew && self.repo == "cask" {
+            "cask"
+        } else {
+            self.source.label()
+        }
+    }
+
     pub fn key(&self) -> String {
         format!("{}:{}/{}", self.source.label(), self.repo, self.name)
     }
@@ -168,6 +177,8 @@ pub struct Backends {
     pub snap: bool,
     /// Path of the `brew` command, when Homebrew is installed.
     pub brew: Option<String>,
+    /// Homebrew casks (GUI apps) are only available on macOS.
+    pub casks: bool,
     /// `checkupdates` (pacman-contrib) checks a fresh copy of the sync
     /// databases without root. Without it we fall back to `pacman -Qu`.
     pub checkupdates: bool,
@@ -196,6 +207,7 @@ impl Backends {
         } else {
             vec!["sudo".to_string()]
         };
+        let brew = brew::find();
         let os = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
         let field = |k: &str| {
             os.lines()
@@ -207,10 +219,15 @@ impl Backends {
             aur_helper,
             flatpak: which("flatpak"),
             snap: which("snap"),
-            brew: brew::find(),
+            casks: cfg!(target_os = "macos") && brew.is_some(),
+            brew,
             checkupdates: which("checkupdates"),
             root_cmd,
-            distro: field("NAME").unwrap_or_else(|| "Linux".into()),
+            distro: if cfg!(target_os = "macos") {
+                format!("macOS {}", output("sw_vers", ["-productVersion"]).trim()).trim().to_string()
+            } else {
+                field("NAME").unwrap_or_else(|| "Linux".into())
+            },
             tumbleweed: field("ID").is_some_and(|id| id.contains("tumbleweed")),
         }
     }
@@ -235,6 +252,7 @@ pub(crate) fn test_backends(native: Native) -> Backends {
         flatpak: true,
         snap: true,
         brew: None,
+        casks: false,
         checkupdates: true,
         root_cmd: vec!["sudo".to_string()],
         distro: "Test".into(),
