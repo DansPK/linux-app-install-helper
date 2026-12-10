@@ -191,6 +191,8 @@ fn parse_info(out: &str) -> Vec<(String, String)> {
                 rows.push(("License".into(), v.to_string()));
             } else if line == "Not installed" {
                 rows.push(("Installed".into(), "no".into()));
+            } else if let Some(how) = line.strip_prefix("Installed (") {
+                rows.push(("Installed".into(), format!("yes ({how}")));
             } else if line.starts_with('/') {
                 rows.push(("Installed".into(), line.to_string()));
             }
@@ -205,7 +207,13 @@ fn parse_info(out: &str) -> Vec<(String, String)> {
                     ));
                 }
             }
-            "Artifacts" => rows.push(("Installs".into(), line.trim().to_string())),
+            // Older brew lists "Firefox.app (App)" under Artifacts, newer
+            // brew lists "Firefox.app" under Apps (or Binaries, …).
+            "Artifacts" | "Apps" | "Binaries" => rows.push(("Installs".into(), line.trim().to_string())),
+            "Installed Versions" => rows.push(("Version here".into(), line.trim().to_string())),
+            "Requirements" => {
+                rows.push(("Requires".into(), line.trim().trim_start_matches("Required: ").into()))
+            }
             "Caveats" => rows.push(("Caveats".into(), line.trim().to_string())),
             _ => {}
         }
@@ -358,6 +366,20 @@ mod tests {
         assert_eq!(get("Version"), Some("133.0.3 (auto_updates)"));
         assert_eq!(get("Installs"), Some("Firefox.app (App)"));
         assert_eq!(get("Installed"), Some("/opt/homebrew/Caskroom/firefox/133.0.3 (123B)"));
+
+        // Homebrew 5+ (captured on a GitHub macOS runner).
+        let out = "==> firefox (Mozilla Firefox): 161.0 (auto updates)\nWeb browser\nhttps://www.mozilla.org/firefox/\n\
+                   Installed (on request)\nFrom: https://github.com/Homebrew/homebrew-cask/blob/HEAD/Casks/f/firefox.rb\n\
+                   ==> Installed Versions\nfirefox 161.0 (553.3MB)\n==> Requirements\nRequired: macOS\n\
+                   ==> Languages\nach, af, an\n==> Apps\nFirefox.app\n==> Analytics\ninstall: 43,975 (30 days)\n";
+        let rows = parse_info(out);
+        let get = |k: &str| rows.iter().find(|(r, _)| r == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("Version"), Some("161.0 (auto updates)"));
+        assert_eq!(get("Installs"), Some("Firefox.app"));
+        assert_eq!(get("Installed"), Some("yes (on request)"));
+        assert_eq!(get("Version here"), Some("firefox 161.0 (553.3MB)"));
+        assert_eq!(get("Requires"), Some("macOS"));
+        assert_eq!(get("URL"), Some("https://www.mozilla.org/firefox/"));
 
         assert!(cask_checksum(r#"{"casks":[{"token":"x","sha256":"0a1b2c"}]}"#).starts_with('✓'));
         assert!(cask_checksum(r#"{"casks":[{"token":"x","sha256":"no_check"}]}"#).starts_with('⚠'));
