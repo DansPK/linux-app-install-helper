@@ -385,7 +385,8 @@ mod tests {
             let d = details(&b, cask);
             let check = &d.iter().find(|(k, _)| k == "Checksums").unwrap().1;
             assert!(check.starts_with('✓') || check.starts_with('⚠'), "{check}");
-            assert!(d.iter().any(|(k, v)| k == "Installs" && v.contains(".app")), "{d:?}");
+            let raw = run(&b, &["info", "--cask", "firefox"]);
+            assert!(d.iter().any(|(k, v)| k == "Installs" && v.contains(".app")), "{d:?}\n--- raw:\n{raw}");
             assert!(b.distro.starts_with("macOS "), "{}", b.distro);
         }
         // Must not error; contents depend on the machine.
