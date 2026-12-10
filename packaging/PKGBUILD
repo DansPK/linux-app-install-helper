@@ -1,7 +1,7 @@
 # Arch Linux package, built from the parent source folder:
 #   cd packaging && makepkg -si
 pkgname=linux-app-install-helper
-pkgver=0.2.0
+pkgver=0.3.0
 pkgrel=1
 pkgdesc="Minimal TUI to search, install, update and remove apps (pacman/AUR, Flatpak, Snap)"
 arch=('x86_64' 'aarch64')
