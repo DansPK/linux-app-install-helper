@@ -1,7 +1,8 @@
 name: Release
 
-# Push a tag like v0.3.0 to build static Linux binaries and macOS binaries
-# (Apple Silicon and Intel) and attach them to a GitHub release.
+# Push a tag like v0.3.0 to build static Linux binaries, macOS binaries
+# (Apple Silicon and Intel) and a Windows x86_64 .zip, and attach them to a
+# GitHub release.
 on:
   push:
     tags: ["v*"]
@@ -34,14 +35,17 @@ jobs:
           - { target: aarch64-unknown-linux-musl, os: ubuntu-latest }
           - { target: aarch64-apple-darwin, os: macos-latest }
           - { target: x86_64-apple-darwin, os: macos-latest }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest }
     steps:
       # actions/checkout can't fetch from SHA-256 repositories, so check out with git.
       - name: Checkout (SHA-256 repo)
+        shell: bash
         run: |
           git init -q --object-format=sha256 .
           git remote add origin "https://github.com/${{ github.repository }}.git"
           git fetch -q --depth 1 origin "${{ github.sha }}"
           git checkout -q FETCH_HEAD
+      # Archives are .tar.gz, and .zip on Windows; each gets a .sha256.
       - uses: taiki-e/upload-rust-binary-action@v1
         with:
           bin: linux-app-install-helper

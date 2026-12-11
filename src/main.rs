@@ -47,6 +47,9 @@ pub enum Filter {
     Flatpak,
     Snap,
     Brew,
+    Npm,
+    Pip,
+    Choco,
 }
 
 impl Filter {
@@ -58,6 +61,9 @@ impl Filter {
             Filter::Flatpak => "flatpak",
             Filter::Snap => "snap",
             Filter::Brew => "brew",
+            Filter::Npm => "npm",
+            Filter::Pip => "pip",
+            Filter::Choco => "choco",
         }
     }
 
@@ -69,6 +75,9 @@ impl Filter {
             Filter::Flatpak => s == Source::Flatpak,
             Filter::Snap => s == Source::Snap,
             Filter::Brew => s == Source::Brew,
+            Filter::Npm => s == Source::Npm,
+            Filter::Pip => s == Source::Pip,
+            Filter::Choco => s == Source::Choco,
         }
     }
 }
@@ -247,6 +256,9 @@ impl App {
                 Source::Flatpak => Filter::Flatpak,
                 Source::Snap => Filter::Snap,
                 Source::Brew => Filter::Brew,
+                Source::Npm => Filter::Npm,
+                Source::Pip => Filter::Pip,
+                Source::Choco => Filter::Choco,
             });
         }
         f
@@ -857,7 +869,7 @@ impl App {
                 }
             }
             KeyCode::Char('f') => self.cycle_filter(),
-            KeyCode::Char(c @ '1'..='6') => self.set_filter(c as usize - '1' as usize),
+            KeyCode::Char(c @ '1'..='9') => self.set_filter(c as usize - '1' as usize),
             KeyCode::Char('R') => {
                 self.details.clear();
                 self.refresh();
@@ -881,8 +893,14 @@ fn byte_index(s: &str, chars: usize) -> usize {
 /// check; pacman prints a summary and has a reliable exit code.
 fn run_verify(argv: &[String]) -> io::Result<std::process::ExitStatus> {
     use std::io::BufRead;
+    #[cfg(unix)]
     use std::os::unix::process::ExitStatusExt;
-    let mut child = Command::new(&argv[0]).args(&argv[1..]).stdout(std::process::Stdio::piped()).spawn()?;
+    #[cfg(windows)]
+    use std::os::windows::process::ExitStatusExt;
+    let mut child = Command::new(backend::program(&argv[0]))
+        .args(&argv[1..])
+        .stdout(std::process::Stdio::piped())
+        .spawn()?;
     let mut problems = 0;
     if let Some(out) = child.stdout.take() {
         for line in io::BufReader::new(out).lines() {
@@ -894,7 +912,8 @@ fn run_verify(argv: &[String]) -> io::Result<std::process::ExitStatus> {
     let status = child.wait()?;
     let summary_tool = argv.iter().any(|a| a == "pacman");
     Ok(if status.success() && problems > 0 && !summary_tool {
-        ExitStatusExt::from_raw(1 << 8)
+        // Exit code 1: a wait status on Unix, the code itself on Windows.
+        ExitStatusExt::from_raw(if cfg!(unix) { 1 << 8 } else { 1 })
     } else {
         status
     })
@@ -915,7 +934,11 @@ fn run_external(terminal: &mut DefaultTerminal, cmds: &[Vec<String>], verify: bo
     let mut ok = true;
     for argv in cmds {
         println!("\n\x1b[1;34m::\x1b[0m \x1b[1m{}\x1b[0m\n", argv.join(" "));
-        let result = if verify { run_verify(argv) } else { Command::new(&argv[0]).args(&argv[1..]).status() };
+        let result = if verify {
+            run_verify(argv)
+        } else {
+            Command::new(backend::program(&argv[0])).args(&argv[1..]).status()
+        };
         ok = match result {
             Ok(s) => s.success(),
             Err(e) => {
@@ -1010,7 +1033,8 @@ fn run(
 }
 
 const USAGE: &str = "\
-linux-app-install-helper (laih) - search, install, update and remove apps on Linux
+linux-app-install-helper (laih) - search, install, update and remove apps on
+Linux, macOS and Windows
 
 Usage: laih [--ask] [QUERY]
 
@@ -1019,8 +1043,10 @@ Usage: laih [--ask] [QUERY]
           also toggled with 'a' in that popup, or LAIH_ASK=1)
 
 Package managers: pacman (+ yay/paru for the AUR), apt, dnf, yum, zypper,
-apk and xbps, plus Flatpak, Snap and Homebrew. The system one is detected
-automatically; set LAIH_PM=apt (etc.) to force one.
+apk and xbps, plus Flatpak, Snap, Homebrew, Chocolatey (Windows), npm (global
+packages) and pipx/pip. The system one is detected automatically; set
+LAIH_PM=apt (etc.) to force one. On Windows, run laih as administrator or
+install gsudo so Chocolatey can install.
 Press ? inside the app for key bindings.";
 
 fn main() -> io::Result<()> {
@@ -1041,7 +1067,7 @@ fn main() -> io::Result<()> {
     let backends = Backends::detect();
     if !backends.any() {
         eprintln!(
-            "No supported package manager found (pacman, apt, dnf, yum, zypper, apk, xbps, flatpak, snap, brew)."
+            "No supported package manager found (pacman, apt, dnf, yum, zypper, apk, xbps, flatpak, snap, brew, choco, npm, pipx, pip)."
         );
         std::process::exit(1);
     }
