@@ -4,22 +4,14 @@
 //! or a custom user prefix) is writable, and use sudo only when it is
 //! root-owned (e.g. `/usr` on distro installs).
 
+use super::json::Json;
 use super::*;
 use std::collections::HashMap;
-use std::ffi::CString;
-use std::os::raw::{c_char, c_int};
-use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 const REPO: &str = "npm";
 const CHECKSUM_NOTE: &str =
     "✓ npm verifies the integrity hash of every downloaded tarball against the registry";
-
-extern "C" {
-    /// libc `access(2)`: checks writability with the caller's real uid/gid.
-    fn access(pathname: *const c_char, mode: c_int) -> c_int;
-}
-const W_OK: c_int = 2;
 
 /// Is npm usable?
 pub fn find() -> bool {
@@ -40,7 +32,7 @@ pub fn search(_b: &Backends, q: &str) -> Vec<Package> {
 }
 
 fn parse_search(out: &str, installed: &HashSet<String>) -> Vec<Package> {
-    let Some(Json::Array(items)) = parse_json(out) else {
+    let Some(Json::Array(items)) = Json::parse(out) else {
         return Vec::new();
     };
     items
@@ -79,7 +71,7 @@ fn installed_set() -> HashSet<String> {
 /// `npm ls -g --depth=0 --json` lists top-level packages under
 /// `"dependencies"`. `npm` and `corepack` are real global packages too.
 fn parse_ls(out: &str) -> HashMap<String, String> {
-    let Some(Json::Object(root)) = parse_json(out) else {
+    let Some(Json::Object(root)) = Json::parse(out) else {
         return HashMap::new();
     };
     let Some((_, Json::Object(deps))) = root.iter().find(|(k, _)| k == "dependencies") else {
@@ -108,7 +100,7 @@ pub fn details(_b: &Backends, p: &Package) -> Vec<(String, String)> {
 /// `npm view <name> --json` is a one-element array in npm 9+ and a bare
 /// object in older npm. `installed` is the locally installed version.
 fn parse_view(out: &str, installed: Option<&str>) -> Vec<(String, String)> {
-    let root = match parse_json(out) {
+    let root = match Json::parse(out) {
         Some(Json::Array(items)) => items.into_iter().next(),
         Some(obj @ Json::Object(_)) => Some(obj),
         _ => None,
@@ -208,7 +200,7 @@ pub fn updates(_b: &Backends) -> Vec<Package> {
 /// `npm outdated -g --json` exits 1 when anything is outdated, with valid
 /// JSON on stdout (which `run::output` keeps).
 fn parse_outdated(out: &str) -> Vec<Package> {
-    let Some(Json::Object(entries)) = parse_json(out) else {
+    let Some(Json::Object(entries)) = Json::parse(out) else {
         return Vec::new();
     };
     let mut pkgs = Vec::new();
@@ -301,7 +293,16 @@ fn prefix_writable(prefix: &str) -> bool {
     false
 }
 
+#[cfg(unix)]
 fn is_writable(path: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::raw::{c_char, c_int};
+    use std::os::unix::ffi::OsStrExt;
+    extern "C" {
+        /// libc `access(2)`: checks writability with the caller's real uid/gid.
+        fn access(pathname: *const c_char, mode: c_int) -> c_int;
+    }
+    const W_OK: c_int = 2;
     let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
         return false;
     };
@@ -309,249 +310,19 @@ fn is_writable(path: &Path) -> bool {
     unsafe { access(c_path.as_ptr(), W_OK) == 0 }
 }
 
-// ---- minimal JSON parser ----------------------------------------------------
-//
-// npm's `--json` outputs need nested objects, arrays and escaped strings;
-// `trust::json_str` only reads flat unescaped strings, so parse them here
-// rather than adding a serde dependency.
-
-#[derive(Clone, Debug, PartialEq)]
-enum Json {
-    Null,
-    Bool,
-    Num,
-    Str(String),
-    Array(Vec<Json>),
-    Object(Vec<(String, Json)>),
-}
-
-impl Json {
-    fn get(&self, key: &str) -> Option<&Json> {
-        match self {
-            Json::Object(fields) => fields.iter().find(|(k, _)| k == key).map(|(_, v)| v),
-            _ => None,
-        }
-    }
-
-    fn as_str(&self) -> Option<&str> {
-        match self {
-            Json::Str(s) => Some(s),
-            _ => None,
-        }
-    }
-}
-
-fn parse_json(text: &str) -> Option<Json> {
-    let mut p = JsonParser { text, bytes: text.as_bytes(), pos: 0 };
-    let value = p.value(0)?;
-    p.ws();
-    (p.pos == p.bytes.len()).then_some(value)
-}
-
-struct JsonParser<'a> {
-    text: &'a str,
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> JsonParser<'a> {
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn bump(&mut self) -> Option<u8> {
-        let b = self.peek()?;
-        self.pos += 1;
-        Some(b)
-    }
-
-    fn ws(&mut self) {
-        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
-            self.pos += 1;
-        }
-    }
-
-    fn expect(&mut self, want: u8) -> Option<()> {
-        (self.bump()? == want).then_some(())
-    }
-
-    fn literal(&mut self, word: &str, value: Json) -> Option<Json> {
-        self.text.get(self.pos..)?.starts_with(word).then(|| {
-            self.pos += word.len();
-            value
-        })
-    }
-
-    fn hex4(&mut self) -> Option<u32> {
-        let end = self.pos.checked_add(4)?;
-        let hex = self.text.get(self.pos..end)?;
-        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        self.pos = end;
-        u32::from_str_radix(hex, 16).ok()
-    }
-
-    fn unicode_escape(&mut self) -> Option<char> {
-        let first = self.hex4()?;
-        let code = if (0xD800..=0xDBFF).contains(&first) {
-            if !self.text.get(self.pos..)?.starts_with("\\u") {
-                return None;
-            }
-            self.pos += 2;
-            let second = self.hex4()?;
-            if !(0xDC00..=0xDFFF).contains(&second) {
-                return None;
-            }
-            0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00)
-        } else if (0xDC00..=0xDFFF).contains(&first) {
-            return None;
-        } else {
-            first
-        };
-        char::from_u32(code)
-    }
-
-    fn string(&mut self) -> Option<String> {
-        self.expect(b'"')?;
-        let mut out = String::new();
-        let mut start = self.pos;
-        while let Some(b) = self.peek() {
-            match b {
-                b'"' => {
-                    out.push_str(self.text.get(start..self.pos)?);
-                    self.pos += 1;
-                    return Some(out);
-                }
-                b'\\' => {
-                    out.push_str(self.text.get(start..self.pos)?);
-                    self.pos += 1;
-                    match self.bump()? {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\u{0008}'),
-                        b'f' => out.push('\u{000c}'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' => out.push(self.unicode_escape()?),
-                        _ => return None,
-                    }
-                    start = self.pos;
-                }
-                0x00..=0x1F => return None,
-                _ => self.pos += 1,
-            }
-        }
-        None
-    }
-
-    fn number(&mut self) -> Option<Json> {
-        let start = self.pos;
-        if self.peek() == Some(b'-') {
-            self.pos += 1;
-        }
-        match self.peek()? {
-            b'0' => self.pos += 1,
-            b'1'..=b'9' => {
-                self.pos += 1;
-                while matches!(self.peek(), Some(b'0'..=b'9')) {
-                    self.pos += 1;
-                }
-            }
-            _ => return None,
-        }
-        if self.peek() == Some(b'.') {
-            self.pos += 1;
-            let digits = self.pos;
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
-            if self.pos == digits {
-                return None;
-            }
-        }
-        if matches!(self.peek(), Some(b'e' | b'E')) {
-            self.pos += 1;
-            if matches!(self.peek(), Some(b'+' | b'-')) {
-                self.pos += 1;
-            }
-            let digits = self.pos;
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
-            if self.pos == digits {
-                return None;
-            }
-        }
-        (self.pos > start).then_some(Json::Num)
-    }
-
-    fn array(&mut self, depth: usize) -> Option<Json> {
-        self.expect(b'[')?;
-        self.ws();
-        let mut items = Vec::new();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Some(Json::Array(items));
-        }
-        loop {
-            items.push(self.value(depth + 1)?);
-            self.ws();
-            match self.bump()? {
-                b',' => self.ws(),
-                b']' => return Some(Json::Array(items)),
-                _ => return None,
-            }
-        }
-    }
-
-    fn object(&mut self, depth: usize) -> Option<Json> {
-        self.expect(b'{')?;
-        self.ws();
-        let mut fields = Vec::new();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Some(Json::Object(fields));
-        }
-        loop {
-            let key = self.string()?;
-            self.ws();
-            self.expect(b':')?;
-            let value = self.value(depth + 1)?;
-            fields.push((key, value));
-            self.ws();
-            match self.bump()? {
-                b',' => self.ws(),
-                b'}' => return Some(Json::Object(fields)),
-                _ => return None,
-            }
-        }
-    }
-
-    fn value(&mut self, depth: usize) -> Option<Json> {
-        if depth > 64 {
-            return None;
-        }
-        self.ws();
-        match self.peek()? {
-            b'"' => self.string().map(Json::Str),
-            b'[' => self.array(depth),
-            b'{' => self.object(depth),
-            b't' => self.literal("true", Json::Bool),
-            b'f' => self.literal("false", Json::Bool),
-            b'n' => self.literal("null", Json::Null),
-            b'-' | b'0'..=b'9' => self.number(),
-            _ => None,
-        }
-    }
+/// On Windows the global prefix is the user's own `%APPDATA%\npm`, and
+/// there is no sudo to fall back on.
+#[cfg(not(unix))]
+fn is_writable(_path: &Path) -> bool {
+    true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+    #[cfg(unix)]
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn pkg(name: &str) -> Package {
@@ -560,40 +331,6 @@ mod tests {
 
     fn get<'a>(rows: &'a [(String, String)], key: &str) -> Option<&'a str> {
         rows.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
-    }
-
-    #[test]
-    fn json_parser_handles_escapes_and_rejects_bad_input() {
-        let v = parse_json(
-            r#"{"s":"a\"b\\c\/d\n\t\u00e9\ud83d\ude80 café","n":-12.5e+2,"b":true,"x":null,"a":[1,{}]}"#,
-        )
-        .unwrap();
-        assert_eq!(v.get("s").and_then(Json::as_str), Some("a\"b\\c/d\n\té🚀 café"));
-        assert_eq!(v.get("n"), Some(&Json::Num));
-        assert_eq!(v.get("b"), Some(&Json::Bool));
-        assert_eq!(v.get("x"), Some(&Json::Null));
-        assert_eq!(v.get("a"), Some(&Json::Array(vec![Json::Num, Json::Object(vec![])])));
-
-        for bad in [
-            "",
-            "{",
-            r#"{"a":1,}"#,
-            "[1,]",
-            r#""unterminated"#,
-            r#""\x""#,
-            r#""\ud800""#,
-            r#""\udc00""#,
-            r#""\ud800\u0041""#,
-            "\"raw\nnewline\"",
-            "01",
-            "1.",
-            "{} trailing",
-            "tru",
-        ] {
-            assert_eq!(parse_json(bad), None, "should reject {bad:?}");
-        }
-        let deep = format!("{}1{}", "[".repeat(70), "]".repeat(70));
-        assert_eq!(parse_json(&deep), None);
     }
 
     #[test]
@@ -800,6 +537,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn prefix_writable_walks_to_existing_ancestor() {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let dir = std::env::temp_dir().join(format!("laih-npm-test-{}-{nanos}", std::process::id()));

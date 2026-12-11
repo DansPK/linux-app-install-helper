@@ -10,6 +10,7 @@ mod brew;
 mod choco;
 mod dnf;
 mod flatpak;
+mod json;
 mod npm;
 mod pacman;
 mod pip;
