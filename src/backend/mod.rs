@@ -566,6 +566,14 @@ pub fn install_cmds(b: &Backends, pkgs: &[Package]) -> Result<Cmds, String> {
     if pkgs.iter().any(|p| p.source == Source::Aur) && b.aur_helper.is_none() {
         return Err("No AUR helper (yay/paru) found".into());
     }
+    if b.pip == Some(pip::Tool::Pip)
+        && pkgs.iter().any(|p| p.source == Source::Pip)
+        && pip::externally_managed()
+    {
+        return Err("This system's Python is managed by the distro, so pip can't install apps. \
+                    Install pipx (e.g. the python-pipx or pipx package) and laih will use it."
+            .into());
+    }
     let mut cmds = Vec::new();
     if let (Some(n), false) = (b.native, native_pkgs.is_empty()) {
         cmds.extend(native!(n, install(b, &native_pkgs)));
