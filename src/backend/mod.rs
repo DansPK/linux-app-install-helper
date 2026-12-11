@@ -646,6 +646,11 @@ pub fn install_cmds(b: &Backends, pkgs: &[Package]) -> Result<Cmds, String> {
     if pkgs.iter().any(|p| p.source == Source::Aur) && b.aur_helper.is_none() {
         return Err("No AUR helper (yay/paru) found".into());
     }
+    if pkgs.iter().any(|p| p.source == Source::Choco) {
+        if let Some(e) = choco::admin_error(b) {
+            return Err(e);
+        }
+    }
     if b.pip == Some(pip::Tool::Pip)
         && pkgs.iter().any(|p| p.source == Source::Pip)
         && pip::externally_managed()

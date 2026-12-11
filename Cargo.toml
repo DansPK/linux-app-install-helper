@@ -2,8 +2,8 @@
 name = "linux-app-install-helper"
 version = "0.3.0"
 edition = "2021"
-rust-version = "1.74"
-description = "A minimal TUI to search, install, update and remove apps on Linux (pacman/AUR, apt, dnf, yum, zypper, apk, xbps, Flatpak, Snap)"
+rust-version = "1.77.2"
+description = "A minimal TUI to search, install, update and remove apps on Linux, macOS and Windows (pacman/AUR, apt, dnf, yum, zypper, apk, xbps, Flatpak, Snap, Homebrew, Chocolatey, npm, pipx/pip)"
 license = "MIT"
 
 [[bin]]

@@ -3,8 +3,8 @@
 [![CI](https://github.com/DansPK/linux-app-install-helper/actions/workflows/ci.yml/badge.svg)](https://github.com/DansPK/linux-app-install-helper/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-A minimal terminal UI to **search, install, update and remove apps** on Linux and
-macOS, with one interface for every major package manager.
+A minimal terminal UI to **search, install, update and remove apps** on Linux,
+macOS and Windows, with one interface for every major package manager.
 
 Run it with `laih` (or the full name `linux-app-install-helper`).
 
@@ -24,7 +24,8 @@ Run it with `laih` (or the full name `linux-app-install-helper`).
 
 ## Features
 
-- **Search as you type** across your distro's repositories, the AUR, Flatpak, Snap and Homebrew,
+- **Search as you type** across your distro's repositories, the AUR, Flatpak, Snap, Homebrew,
+  Chocolatey, npm and PyPI (through pipx),
   merged into one ranked list. Fast sources show up first; slower ones join as they arrive.
 - **App details**: description, version, size, dependencies, homepage and more.
 - **Install and remove**, one app or many at once: mark them with `space`, then install
@@ -62,6 +63,9 @@ The system package manager is detected automatically.
 | `xbps`               | Void Linux                                     |
 | `flatpak`            | any distro with Flatpak installed              |
 | `snap`               | any distro with snapd installed                |
+| `choco`              | **Windows** ([Chocolatey](https://chocolatey.org)). Needs an administrator terminal, or [gsudo](https://github.com/gerardog/gsudo) installed |
+| `npm`                | any OS with Node.js: global packages (`npm install -g`). Uses `sudo` only when the global folder isn't writable by you |
+| `pipx` / `pip`       | any OS with Python: apps from PyPI, each in its own environment with pipx. Falls back to `pip install --user` when pipx is missing (not on distros that protect the system Python, such as Arch and Debian: install pipx there) |
 | `brew`               | **macOS** (formulae and casks, i.e. apps like Firefox or VS Code) and any Linux distro with [Homebrew](https://brew.sh) (formulae). Runs as your user, never with sudo |
 
 To force a specific manager, set `LAIH_PM`, e.g. `LAIH_PM=apt laih`.
@@ -105,9 +109,26 @@ isn't signed by Apple. Allow it with
 `xattr -d com.apple.quarantine ~/.local/bin/linux-app-install-helper`.
 Building from source (below) works on macOS too (`brew install rust`).
 
-### From source (any distro or macOS)
+### Windows
 
-You need [Rust](https://www.rust-lang.org/tools/install) 1.74 or newer.
+Install [Chocolatey](https://chocolatey.org/install) first. Download the
+`x86_64-pc-windows-msvc` `.zip` from [Releases](https://github.com/DansPK/linux-app-install-helper/releases)
+plus its `.sha256` file, and check it in PowerShell:
+
+```powershell
+(Get-FileHash .\linux-app-install-helper-*-x86_64-pc-windows-msvc.zip -Algorithm SHA256).Hash
+Get-Content .\linux-app-install-helper-*-x86_64-pc-windows-msvc.sha256   # the hashes must match
+```
+
+Unzip it and put `linux-app-install-helper.exe` in a folder on your `PATH` (copy it
+as `laih.exe` too for the short name). Run it in Windows Terminal. Chocolatey needs
+administrator rights: open the terminal "as administrator", or install
+[gsudo](https://github.com/gerardog/gsudo) (`choco install gsudo`) and laih will
+use it to ask for elevation only when installing. npm and pipx work on Windows too.
+
+### From source (any distro, macOS or Windows)
+
+You need [Rust](https://www.rust-lang.org/tools/install) 1.77.2 or newer.
 
 ```sh
 git clone https://github.com/DansPK/linux-app-install-helper.git
@@ -157,7 +178,7 @@ Start typing to search. `✓` marks installed apps and `●` marks apps you've s
 | `v` | verify the files of marked (or the selected) installed apps |
 | `a` | (confirm popup) turn auto-answering of prompts on or off |
 | `tab` / `shift-tab` | switch between Search, Installed and Updates |
-| `f`, `1`–`6`, `ctrl-f` | filter by source (all / repo / aur / flatpak / snap / brew) |
+| `f`, `1`–`9`, `ctrl-f` | filter by source (all / repo / aur / flatpak / snap / brew / choco / npm / pip) |
 | `/` | back to the search box |
 | `pgup` / `pgdn` | scroll the details pane |
 | `R` | refresh / re-check for updates |
@@ -195,8 +216,18 @@ Notes for some distros:
   `apk audit` and lists every file that no longer matches its package.
 - **Homebrew**: found on your `PATH` or in `/home/linuxbrew/.linuxbrew`. Brew checks the
   sha256 of every download itself. "Update everything" runs `brew update` and `brew upgrade`.
+- **Chocolatey**: the details pane shows each package's moderation status (approved,
+  exempted or not approved) and whether choco checks download checksums. laih warns
+  when `checksumFiles` is off, `allowEmptyChecksums` is on, or a source uses plain
+  `http://`. "Update everything" runs `choco upgrade all`.
+- **npm**: updates use `npm install -g name@latest`, because `npm update -g` stays
+  inside the saved version range and misses major versions. npm checks the integrity
+  hash of every download.
+- **PyPI (pipx / pip)**: PyPI has no search API any more, so search finds a project
+  only by its exact name (`httpie`, `black`…). pipx installs each app in its own
+  environment and never needs root.
 - If `sudo` isn't installed but `doas` is, `doas` is used. When run as root, no prefix
-  is added.
+  is added. On Windows, `gsudo` is used when laih isn't already elevated.
 
 ## Development
 
@@ -208,7 +239,8 @@ cargo fmt
 ```
 
 CI runs all of these on every push, and also checks that the code still builds with the
-minimum supported Rust version (1.74). Pushing a tag like `v0.2.0` builds static
+minimum supported Rust version (1.77.2, the first with safe argument quoting for
+Windows `.cmd` programs like npm). CI also builds and tests on Windows. Pushing a tag like `v0.2.0` builds static
 binaries and attaches them to a GitHub release.
 
 The code is organized as:
@@ -216,7 +248,9 @@ The code is organized as:
 - `src/main.rs`: app state, keys and the event loop
 - `src/ui.rs`: drawing (built with [ratatui](https://ratatui.rs))
 - `src/backend/`: one module per package manager (`pacman.rs`, `apt.rs`, `dnf.rs`,
-  `yum.rs`, `zypper.rs`, `apk.rs`, `xbps.rs`, `flatpak.rs`, `snap.rs`, `brew.rs`)
+  `yum.rs`, `zypper.rs`, `apk.rs`, `xbps.rs`, `flatpak.rs`, `snap.rs`, `brew.rs`,
+  `choco.rs`, `npm.rs`, `pip.rs`)
+- `src/backend/json.rs`: a small JSON reader for the tools that print JSON
 - `src/backend/trust.rs`: auto-answering prompts, signature/checksum checks and verify
 - `src/backend/run.rs`: runs commands with a timeout and cancellation, and collects errors
 

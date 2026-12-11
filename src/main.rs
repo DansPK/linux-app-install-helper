@@ -1033,7 +1033,8 @@ fn run(
 }
 
 const USAGE: &str = "\
-linux-app-install-helper (laih) - search, install, update and remove apps on Linux
+linux-app-install-helper (laih) - search, install, update and remove apps on
+Linux, macOS and Windows
 
 Usage: laih [--ask] [QUERY]
 
@@ -1042,8 +1043,10 @@ Usage: laih [--ask] [QUERY]
           also toggled with 'a' in that popup, or LAIH_ASK=1)
 
 Package managers: pacman (+ yay/paru for the AUR), apt, dnf, yum, zypper,
-apk and xbps, plus Flatpak, Snap and Homebrew. The system one is detected
-automatically; set LAIH_PM=apt (etc.) to force one.
+apk and xbps, plus Flatpak, Snap, Homebrew, Chocolatey (Windows), npm (global
+packages) and pipx/pip. The system one is detected automatically; set
+LAIH_PM=apt (etc.) to force one. On Windows, run laih as administrator or
+install gsudo so Chocolatey can install.
 Press ? inside the app for key bindings.";
 
 fn main() -> io::Result<()> {
@@ -1064,7 +1067,7 @@ fn main() -> io::Result<()> {
     let backends = Backends::detect();
     if !backends.any() {
         eprintln!(
-            "No supported package manager found (pacman, apt, dnf, yum, zypper, apk, xbps, flatpak, snap, brew)."
+            "No supported package manager found (pacman, apt, dnf, yum, zypper, apk, xbps, flatpak, snap, brew, choco, npm, pipx, pip)."
         );
         std::process::exit(1);
     }

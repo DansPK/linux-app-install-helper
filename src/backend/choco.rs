@@ -305,8 +305,6 @@ pub(crate) fn source_warnings(sources: &str) -> Vec<String> {
 }
 
 /// Everything `trust::warnings` should show for Chocolatey.
-// Hooked into `trust::warnings` (`if b.choco`) outside this module.
-#[allow(dead_code)]
 pub(crate) fn trust_warnings() -> Vec<String> {
     let mut w = feature_warnings(&run(&["feature", "list", "--limit-output"]));
     w.extend(source_warnings(&run(&["source", "list", "--limit-output"])));

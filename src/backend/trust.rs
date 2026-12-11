@@ -123,6 +123,9 @@ pub fn warnings(b: &Backends) -> Vec<String> {
             }
         }
     }
+    if b.choco {
+        w.extend(super::choco::trust_warnings());
+    }
     w
 }
 
