@@ -368,11 +368,21 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
 /// for AUR packages, the PKGBUILD's checksums.
 fn security_lines(c: &Confirm, app: &App) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
-    let native = c.pkgs.is_empty() || c.pkgs.iter().any(|p| p.source != Source::Aur);
+    let has = |s: Source| c.pkgs.iter().any(|p| p.source == s);
+    let signed = c.pkgs.is_empty()
+        || c.pkgs
+            .iter()
+            .any(|p| matches!(p.source, Source::Repo | Source::Flatpak | Source::Snap | Source::Brew));
     if app.trust_warnings.is_empty() {
-        if native {
+        if signed {
             lines.push(Line::from(Span::styled(
                 "🔒 Signatures and checksums are verified by the package manager",
+                Style::new().fg(Color::Green),
+            )));
+        }
+        if has(Source::Choco) {
+            lines.push(Line::from(Span::styled(
+                "🔒 Chocolatey checks the checksum of every download",
                 Style::new().fg(Color::Green),
             )));
         }
@@ -380,6 +390,19 @@ fn security_lines(c: &Confirm, app: &App) -> Vec<Line<'static>> {
         for w in &app.trust_warnings {
             lines.push(Line::from(Span::styled(format!("⚠ {w}"), Style::new().fg(Color::Red))));
         }
+    }
+    // Language registries: anyone can publish, and nothing is signed.
+    if has(Source::Npm) {
+        lines.push(Line::from(Span::styled(
+            "npm: checked against the registry's integrity hash; packages aren't signed or reviewed",
+            Style::new().fg(Color::Yellow),
+        )));
+    }
+    if has(Source::Pip) {
+        lines.push(Line::from(Span::styled(
+            "PyPI: downloaded over HTTPS; packages aren't signed or reviewed",
+            Style::new().fg(Color::Yellow),
+        )));
     }
     for p in c.pkgs.iter().filter(|p| p.source == Source::Aur) {
         let check = app

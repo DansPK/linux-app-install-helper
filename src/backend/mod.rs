@@ -926,4 +926,41 @@ mod tests {
         assert_eq!(windows_name("Microsoft Windows [Version 10.0.19045.5131]"), "Windows 10 (10.0.19045)");
         assert_eq!(windows_name(""), "Windows");
     }
+
+    /// Real npm and pipx/pip on this machine, through the same calls the app
+    /// makes. Read-only: it builds install commands but never runs them.
+    /// `cargo test -- --ignored live_npm_pip --nocapture`
+    #[test]
+    #[ignore]
+    fn live_npm_pip() {
+        let b = Backends::detect();
+        for (source, query, name) in [(Source::Npm, "cowsay", "cowsay"), (Source::Pip, "httpie", "httpie")] {
+            let (found, errors) = within(None, || search_source(&b, source, query));
+            assert!(errors.is_empty(), "{source:?} search: {errors:?}");
+            let p = found.iter().find(|p| p.name.eq_ignore_ascii_case(name)).expect("found by search");
+            println!("{source:?} search {query}: {} results, {} {}", found.len(), p.name, p.version);
+            // Typing a partial name must not show errors (PyPI 404s, npm no-matches).
+            let (_, errors) = within(None, || search_source(&b, source, "zzqqxx-no-such-package-laih"));
+            assert!(errors.is_empty(), "{source:?} search for a missing name: {errors:?}");
+            let (info, errors) = within(None, || details(&b, p));
+            assert!(errors.is_empty() && !info.is_empty(), "{source:?} details: {errors:?} {info:?}");
+            println!("{source:?} details: {info:?}");
+            let (updates, errors) = within(None, || updates_source(&b, source));
+            assert!(errors.is_empty(), "{source:?} updates: {errors:?}");
+            println!(
+                "{source:?} updates: {:?}",
+                updates.iter().map(|u| (&u.name, &u.version, &u.new_version)).collect::<Vec<_>>()
+            );
+            println!("{source:?} install: {:?}", install_cmds(&b, std::slice::from_ref(p)));
+            println!("{source:?} remove: {:?}", remove_cmds(&b, std::slice::from_ref(p)));
+        }
+        let (all, errors) = within(None, || installed(&b));
+        assert!(errors.is_empty(), "installed: {errors:?}");
+        for s in [Source::Npm, Source::Pip] {
+            let mine: Vec<_> =
+                all.iter().filter(|p| p.source == s).map(|p| format!("{} {}", p.name, p.version)).collect();
+            println!("{s:?} installed: {mine:?}");
+        }
+        println!("full update: {:?}", full_update_cmds(&b));
+    }
 }
