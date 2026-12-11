@@ -90,7 +90,8 @@ fn project(name: &str) -> Option<Project> {
     }
     let get = |name| {
         let url = format!("https://pypi.org/pypi/{name}/json");
-        parse_pypi(&output("curl", ["-fsSL", "--max-time", "20", &url]))
+        // Let PyPI's 404 JSON reach the parser without reporting a command error.
+        parse_pypi(&output("curl", ["-sSL", "--max-time", "20", &url]))
     };
     let normalized = normalize(name);
     get(name).or_else(|| (normalized != name).then(|| get(&normalized)).flatten())
