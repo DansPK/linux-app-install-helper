@@ -303,4 +303,20 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(10));
         assert!(errors.is_empty(), "cancelling is not an error");
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_runs_cmd_shims_with_quoted_args() {
+        // npm and pipx are .cmd files that pass on %*; a search query must reach
+        // them as one quoted argument, never as cmd.exe syntax.
+        let dir = std::env::temp_dir().join(format!("laih-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shim = dir.join("shim.cmd");
+        std::fs::write(&shim, "@echo off\r\necho %*\r\n").unwrap();
+        let shim = shim.to_string_lossy().into_owned();
+        let (out, errors) = within(None, || output(&shim, ["a b&echo injected"]));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(out.trim(), "\"a b&echo injected\"");
+    }
 }
