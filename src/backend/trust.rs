@@ -15,10 +15,10 @@ pub fn auto_yes(cmds: &[Vec<String>]) -> Cmds {
 
 fn auto_yes_one(cmd: &[String]) -> Vec<String> {
     let mut c = cmd.to_vec();
-    let Some(i) = c.iter().position(|a| !matches!(a.as_str(), "sudo" | "doas")) else {
+    let Some(i) = c.iter().position(|a| !matches!(a.as_str(), "sudo" | "doas" | "gsudo")) else {
         return c;
     };
-    let prog = c[i].rsplit('/').next().unwrap_or_default().to_string();
+    let prog = program_name(&c[i]);
     let mut add = |at: usize, flag: &str| {
         if at <= c.len() && !c.iter().any(|a| a == flag) {
             c.insert(at, flag.to_string());
@@ -49,6 +49,16 @@ fn auto_yes_one(cmd: &[String]) -> Vec<String> {
         _ => {}
     }
     c
+}
+
+/// "choco" from "choco", "/usr/bin/choco" or "C:\\ProgramData\\chocolatey\\bin\\choco.exe".
+fn program_name(path: &str) -> String {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
+    let lower = name.to_ascii_lowercase();
+    [".exe", ".cmd", ".bat"]
+        .iter()
+        .find_map(|e| lower.strip_suffix(e).map(|_| name[..name.len() - e.len()].to_string()))
+        .unwrap_or_else(|| name.to_string())
 }
 
 // ---- signature / checksum settings ----------------------------------------------
@@ -490,6 +500,19 @@ mod tests {
         );
         // Applying twice changes nothing.
         assert_eq!(auto_yes(&got), got);
+    }
+
+    #[test]
+    fn auto_yes_windows_paths() {
+        assert_eq!(program_name(r"C:\ProgramData\chocolatey\bin\choco.exe"), "choco");
+        assert_eq!(program_name(r"C:\Program Files\nodejs\NPM.CMD"), "NPM");
+        assert_eq!(program_name("/usr/bin/pacman"), "pacman");
+        let got = auto_yes(&[
+            v(&["gsudo", "choco", "install", "git"]),
+            v(&[r"C:\ProgramData\chocolatey\bin\choco.exe", "upgrade", "all"]),
+        ]);
+        assert_eq!(got[0], v(&["gsudo", "choco", "install", "-y", "git"]));
+        assert_eq!(got[1], v(&[r"C:\ProgramData\chocolatey\bin\choco.exe", "upgrade", "-y", "all"]));
     }
 
     #[test]

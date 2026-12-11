@@ -9,6 +9,7 @@
 use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -29,14 +30,19 @@ const NOT_ERRORS: &[&str] = &[
     "there are no updates",
 ];
 
+#[cfg(unix)]
 extern "C" {
     /// libc `kill(2)`; a negative pid signals the whole process group.
     fn kill(pid: i32, sig: i32) -> i32;
 }
+#[cfg(unix)]
 const SIGKILL: i32 = 9;
 
-/// Kill a process group by its id (no-op if it is already gone).
-fn kill_pgid(pgid: u32) {
+/// Kill a command and everything it started (no-op if it is already gone).
+/// On Unix each command runs in its own process group, whose id is the
+/// command's pid.
+#[cfg(unix)]
+fn kill_tree(pgid: u32) {
     if let Ok(pid) = i32::try_from(pgid) {
         // SAFETY: plain syscall with integer arguments; pid > 0 so -pid
         // targets exactly the group we created for this command.
@@ -46,9 +52,23 @@ fn kill_pgid(pgid: u32) {
     }
 }
 
+/// Kill a command and everything it started (no-op if it is already gone).
+/// Windows has no process groups to signal: `taskkill /T` walks the tree
+/// (`npm.cmd` runs node under cmd.exe, choco runs installers), so a
+/// grandchild doesn't keep our output pipes open after a cancel.
+#[cfg(windows)]
+fn kill_tree(pid: u32) {
+    let _ = Command::new("taskkill")
+        .args(["/T", "/F", "/PID", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
 /// Set when the app quits: nothing new starts and running commands stop.
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
-/// Process groups of the commands currently running.
+/// Pids (process groups on Unix) of the commands currently running.
 static RUNNING: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
 /// Stop every command still running (called when the app quits), so no
@@ -56,7 +76,7 @@ static RUNNING: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 pub fn shutdown() {
     SHUTDOWN.store(true, Ordering::SeqCst);
     let groups = std::mem::take(&mut *RUNNING.lock().unwrap_or_else(|e| e.into_inner()));
-    groups.into_iter().for_each(kill_pgid);
+    groups.into_iter().for_each(kill_tree);
 }
 
 fn track(pid: u32, add: bool) {
@@ -128,9 +148,9 @@ fn read_all(pipe: Option<impl Read + Send + 'static>) -> thread::JoinHandle<Vec<
     })
 }
 
-/// Kill the command and anything it started (it runs in its own process group).
+/// Kill the command and anything it started.
 fn kill_group(child: &mut Child) {
-    kill_pgid(child.id());
+    kill_tree(child.id());
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -154,14 +174,11 @@ where
     if cancelled() {
         return String::new();
     }
-    let spawned = Command::new(cmd)
-        .args(args)
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn();
+    let mut command = Command::new(super::program(cmd));
+    command.args(args).env("LC_ALL", "C").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    command.process_group(0);
+    let spawned = command.spawn();
     let mut child = match spawned {
         Ok(c) => c,
         Err(e) => {
@@ -212,6 +229,7 @@ where
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn captures_stdout() {
         let (out, errors) = within(None, || output("sh", ["-c", "echo hello"]));
@@ -219,12 +237,14 @@ mod tests {
         assert!(errors.is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn reports_real_failures() {
         let (_, errors) = within(None, || output("sh", ["-c", "echo 'error: database locked' >&2; exit 1"]));
         assert_eq!(errors, vec!["sh: error: database locked".to_string()]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn ignores_no_results_and_nonzero_with_output() {
         let (_, errors) = within(None, || output("sh", ["-c", "echo 'No matching snaps' >&2; exit 1"]));
@@ -241,6 +261,7 @@ mod tests {
         assert_eq!(errors.len(), 1);
     }
 
+    #[cfg(unix)]
     #[test]
     fn cancelled_job_kills_the_command_quickly() {
         let counter = Arc::new(AtomicU64::new(0));
@@ -253,6 +274,33 @@ mod tests {
         let start = Instant::now();
         let (_, errors) = within(Some(job), || output("sh", ["-c", "sleep 30"]));
         assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(errors.is_empty(), "cancelling is not an error");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_captures_stdout_and_reports_failures() {
+        let (out, errors) = within(None, || output("cmd", ["/C", "echo hello"]));
+        assert_eq!(out.trim(), "hello");
+        assert!(errors.is_empty());
+        let (_, errors) = within(None, || output("cmd", ["/C", "echo error: locked 1>&2 & exit /b 1"]));
+        assert_eq!(errors, vec!["cmd: error: locked".to_string()]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_cancelled_job_kills_the_command_quickly() {
+        let counter = Arc::new(AtomicU64::new(0));
+        let job = Job::new(&counter);
+        let c = counter.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            c.fetch_add(1, Ordering::SeqCst);
+        });
+        let start = Instant::now();
+        // cmd starts ping as a child: the whole tree must go, or the pipe stays open.
+        let (_, errors) = within(Some(job), || output("cmd", ["/C", "ping -n 30 127.0.0.1"]));
+        assert!(start.elapsed() < Duration::from_secs(10));
         assert!(errors.is_empty(), "cancelling is not an error");
     }
 }
