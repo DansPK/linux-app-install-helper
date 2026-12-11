@@ -20,6 +20,9 @@ fn source_color(s: Source) -> Color {
         Source::Flatpak => Color::Cyan,
         Source::Snap => Color::LightGreen,
         Source::Brew => Color::Yellow,
+        Source::Npm => Color::Red,
+        Source::Pip => Color::LightBlue,
+        Source::Choco => Color::LightYellow,
     }
 }
 
@@ -506,7 +509,7 @@ fn draw_help(f: &mut Frame) {
         ("  u / U", "update marked or selected / update all"),
         ("  v", "verify installed files (checksums)"),
         ("  / or s", "back to search box"),
-        ("  f or 1-6", "filter by source"),
+        ("  f or 1-9", "filter by source"),
         ("  R", "refresh / re-check updates"),
         ("  q / esc", "quit"),
         ("", ""),

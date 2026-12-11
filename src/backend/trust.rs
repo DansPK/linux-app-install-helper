@@ -42,7 +42,10 @@ fn auto_yes_one(cmd: &[String]) -> Vec<String> {
         "brew" => {
             c.splice(i..i, ["env".to_string(), "HOMEBREW_NO_ASK=1".to_string()]);
         }
-        // apk and snap don't ask.
+        // Subcommand first: `choco install -y x`, `pip uninstall -y x`.
+        "choco" => add(i + 2, "-y"),
+        "pip" | "pip3" if cmd.get(i + 1).map(String::as_str) == Some("uninstall") => add(i + 2, "-y"),
+        // apk, snap, npm and pipx don't ask.
         _ => {}
     }
     c

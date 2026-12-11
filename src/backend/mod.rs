@@ -7,9 +7,12 @@
 mod apk;
 mod apt;
 mod brew;
+mod choco;
 mod dnf;
 mod flatpak;
+mod npm;
 mod pacman;
+mod pip;
 mod run;
 mod snap;
 mod trust;
@@ -38,6 +41,12 @@ pub enum Source {
     Snap,
     /// Homebrew formulae.
     Brew,
+    /// Global npm packages (command line tools written in JavaScript).
+    Npm,
+    /// Python apps from PyPI, through pipx (or pip when pipx is missing).
+    Pip,
+    /// Chocolatey (Windows).
+    Choco,
 }
 
 impl Source {
@@ -48,6 +57,9 @@ impl Source {
             Source::Flatpak => "flatpak",
             Source::Snap => "snap",
             Source::Brew => "brew",
+            Source::Npm => "npm",
+            Source::Pip => "pip",
+            Source::Choco => "choco",
         }
     }
 }
@@ -179,6 +191,12 @@ pub struct Backends {
     pub brew: Option<String>,
     /// Homebrew casks (GUI apps) are only available on macOS.
     pub casks: bool,
+    /// `npm` is installed.
+    pub npm: bool,
+    /// The tool used for PyPI apps: pipx, or pip as a fallback.
+    pub pip: Option<pip::Tool>,
+    /// `choco` (Chocolatey) is installed.
+    pub choco: bool,
     /// `checkupdates` (pacman-contrib) checks a fresh copy of the sync
     /// databases without root. Without it we fall back to `pacman -Qu`.
     pub checkupdates: bool,
@@ -221,6 +239,9 @@ impl Backends {
             snap: which("snap"),
             casks: cfg!(target_os = "macos") && brew.is_some(),
             brew,
+            npm: npm::find(),
+            pip: pip::find(),
+            choco: choco::find(),
             checkupdates: which("checkupdates"),
             root_cmd,
             distro: if cfg!(target_os = "macos") {
@@ -234,7 +255,13 @@ impl Backends {
 
     /// Is there anything at all we can manage?
     pub fn any(&self) -> bool {
-        self.native.is_some() || self.flatpak || self.snap || self.brew.is_some()
+        self.native.is_some()
+            || self.flatpak
+            || self.snap
+            || self.brew.is_some()
+            || self.npm
+            || self.pip.is_some()
+            || self.choco
     }
 
     /// argv that runs as root: `sudo` + `args` + `rest`.
@@ -253,6 +280,9 @@ pub(crate) fn test_backends(native: Native) -> Backends {
         snap: true,
         brew: None,
         casks: false,
+        npm: false,
+        pip: None,
+        choco: false,
         checkupdates: true,
         root_cmd: vec!["sudo".to_string()],
         distro: "Test".into(),
@@ -385,6 +415,15 @@ pub fn search_sources(b: &Backends) -> Vec<Source> {
     if b.brew.is_some() {
         s.push(Source::Brew);
     }
+    if b.choco {
+        s.push(Source::Choco);
+    }
+    if b.npm {
+        s.push(Source::Npm);
+    }
+    if b.pip.is_some() {
+        s.push(Source::Pip);
+    }
     s
 }
 
@@ -404,6 +443,9 @@ pub fn search_source(b: &Backends, source: Source, query: &str) -> Vec<Package> 
         Source::Flatpak => flatpak::search(query),
         Source::Snap => snap::search(query),
         Source::Brew => brew::search(b, query),
+        Source::Npm => npm::search(b, query),
+        Source::Pip => pip::search(b, query),
+        Source::Choco => choco::search(b, query),
     }
 }
 
@@ -434,8 +476,10 @@ fn rank(p: &Package, q: &str) -> (u8, u8, usize, String) {
         Source::Repo => 0,
         Source::Flatpak => 1,
         Source::Snap => 2,
-        Source::Brew => 3,
+        Source::Brew | Source::Choco => 3,
         Source::Aur => 4,
+        // Language package managers: mostly libraries, so after app sources.
+        Source::Npm | Source::Pip => 5,
     };
     (tier(&name).min(tier(&display)), src, name.len(), name)
 }
@@ -454,6 +498,15 @@ pub fn installed(b: &Backends) -> Vec<Package> {
     }
     if b.snap {
         pkgs.extend(snap::installed());
+    }
+    if b.choco {
+        pkgs.extend(choco::installed(b));
+    }
+    if b.npm {
+        pkgs.extend(npm::installed(b));
+    }
+    if b.pip.is_some() {
+        pkgs.extend(pip::installed(b));
     }
     pkgs.sort_by_cached_key(|p| p.display.to_lowercase());
     pkgs
@@ -481,11 +534,25 @@ pub fn details(b: &Backends, p: &Package) -> Vec<(String, String)> {
         Source::Flatpak => flatpak::details(p),
         Source::Snap => snap::details(p),
         Source::Brew => brew::details(b, p),
+        Source::Npm => npm::details(b, p),
+        Source::Pip => pip::details(b, p),
+        Source::Choco => choco::details(b, p),
     }
 }
 
 fn of_source(pkgs: &[Package], s: Source) -> Vec<Package> {
     pkgs.iter().filter(|p| p.source == s).cloned().collect()
+}
+
+/// Commands for the npm, pip and choco packages in `pkgs`: `f` gets each of
+/// those sources that has packages, with its packages.
+fn each_extra(pkgs: &[Package], f: impl Fn(Source, &[Package]) -> Cmds) -> Cmds {
+    [Source::Choco, Source::Npm, Source::Pip]
+        .into_iter()
+        .map(|s| (s, of_source(pkgs, s)))
+        .filter(|(_, p)| !p.is_empty())
+        .flat_map(|(s, p)| f(s, &p))
+        .collect()
 }
 
 fn split(pkgs: &[Package]) -> (Vec<Package>, Vec<Package>, Vec<Package>) {
@@ -509,6 +576,12 @@ pub fn install_cmds(b: &Backends, pkgs: &[Package]) -> Result<Cmds, String> {
     if !formulae.is_empty() {
         cmds.extend(brew::install(b, &formulae));
     }
+    cmds.extend(each_extra(pkgs, |s, p| match s {
+        Source::Npm => npm::install(b, p),
+        Source::Pip => pip::install(b, p),
+        Source::Choco => choco::install(b, p),
+        _ => Vec::new(),
+    }));
     Ok(cmds)
 }
 
@@ -529,6 +602,12 @@ pub fn remove_cmds(b: &Backends, pkgs: &[Package]) -> Cmds {
     if !formulae.is_empty() {
         cmds.extend(brew::remove(b, &formulae));
     }
+    cmds.extend(each_extra(pkgs, |s, p| match s {
+        Source::Npm => npm::remove(b, p),
+        Source::Pip => pip::remove(b, p),
+        Source::Choco => choco::remove(b, p),
+        _ => Vec::new(),
+    }));
     cmds
 }
 
@@ -543,6 +622,9 @@ pub fn updates_source(b: &Backends, source: Source) -> Vec<Package> {
         Source::Flatpak => flatpak::updates(),
         Source::Snap => snap::updates(),
         Source::Brew => brew::updates(b),
+        Source::Npm => npm::updates(b),
+        Source::Pip => pip::updates(b),
+        Source::Choco => choco::updates(b),
     }
 }
 
@@ -572,6 +654,12 @@ pub fn update_cmds(b: &Backends, pkgs: &[Package]) -> (Cmds, Option<String>) {
     if !formulae.is_empty() {
         cmds.extend(brew::update(b, &formulae));
     }
+    cmds.extend(each_extra(pkgs, |s, p| match s {
+        Source::Npm => npm::update(b, p),
+        Source::Pip => pip::update(b, p),
+        Source::Choco => choco::update(b, p),
+        _ => Vec::new(),
+    }));
     (cmds, note)
 }
 
@@ -589,6 +677,15 @@ pub fn full_update_cmds(b: &Backends) -> Cmds {
     }
     if b.brew.is_some() {
         cmds.extend(brew::full_update(b));
+    }
+    if b.choco {
+        cmds.extend(choco::full_update(b));
+    }
+    if b.npm {
+        cmds.extend(npm::full_update(b));
+    }
+    if b.pip.is_some() {
+        cmds.extend(pip::full_update(b));
     }
     cmds
 }

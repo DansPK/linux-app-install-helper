@@ -47,6 +47,9 @@ pub enum Filter {
     Flatpak,
     Snap,
     Brew,
+    Npm,
+    Pip,
+    Choco,
 }
 
 impl Filter {
@@ -58,6 +61,9 @@ impl Filter {
             Filter::Flatpak => "flatpak",
             Filter::Snap => "snap",
             Filter::Brew => "brew",
+            Filter::Npm => "npm",
+            Filter::Pip => "pip",
+            Filter::Choco => "choco",
         }
     }
 
@@ -69,6 +75,9 @@ impl Filter {
             Filter::Flatpak => s == Source::Flatpak,
             Filter::Snap => s == Source::Snap,
             Filter::Brew => s == Source::Brew,
+            Filter::Npm => s == Source::Npm,
+            Filter::Pip => s == Source::Pip,
+            Filter::Choco => s == Source::Choco,
         }
     }
 }
@@ -247,6 +256,9 @@ impl App {
                 Source::Flatpak => Filter::Flatpak,
                 Source::Snap => Filter::Snap,
                 Source::Brew => Filter::Brew,
+                Source::Npm => Filter::Npm,
+                Source::Pip => Filter::Pip,
+                Source::Choco => Filter::Choco,
             });
         }
         f
@@ -857,7 +869,7 @@ impl App {
                 }
             }
             KeyCode::Char('f') => self.cycle_filter(),
-            KeyCode::Char(c @ '1'..='6') => self.set_filter(c as usize - '1' as usize),
+            KeyCode::Char(c @ '1'..='9') => self.set_filter(c as usize - '1' as usize),
             KeyCode::Char('R') => {
                 self.details.clear();
                 self.refresh();
