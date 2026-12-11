@@ -202,9 +202,10 @@ pub struct Backends {
     /// databases without root. Without it we fall back to `pacman -Qu`.
     pub checkupdates: bool,
     /// Prefix for commands that need root: ["sudo"], ["doas"], or nothing
-    /// when already root.
+    /// when already root. On Windows: nothing when elevated (administrator),
+    /// else ["gsudo"] when it is installed, else nothing.
     pub root_cmd: Vec<String>,
-    /// Pretty distro name from /etc/os-release.
+    /// Pretty distro name from /etc/os-release ("macOS 15.1", "Windows 11").
     pub distro: String,
     /// openSUSE Tumbleweed upgrades with `zypper dup`.
     pub tumbleweed: bool,
@@ -218,14 +219,7 @@ impl Backends {
         } else {
             None
         };
-        let root = output("id", ["-u"]).trim() == "0";
-        let root_cmd = if root {
-            Vec::new()
-        } else if !which("sudo") && which("doas") {
-            vec!["doas".to_string()]
-        } else {
-            vec!["sudo".to_string()]
-        };
+        let root_cmd = root_cmd();
         let brew = brew::find();
         let os = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
         let field = |k: &str| {
@@ -247,6 +241,8 @@ impl Backends {
             root_cmd,
             distro: if cfg!(target_os = "macos") {
                 format!("macOS {}", output("sw_vers", ["-productVersion"]).trim()).trim().to_string()
+            } else if cfg!(windows) {
+                windows_name(&output("cmd", ["/C", "ver"]))
             } else {
                 field("NAME").unwrap_or_else(|| "Linux".into())
             },
@@ -294,9 +290,92 @@ pub(crate) fn test_backends(native: Native) -> Backends {
 // ---- helpers shared by the modules ----------------------------------------
 
 pub fn which(cmd: &str) -> bool {
-    std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).any(|d| d.join(cmd).is_file()))
-        .unwrap_or(false)
+    find_program(cmd).is_some()
+}
+
+/// File names to look for on PATH. Windows runs `name` as `name.exe`,
+/// `name.cmd`... (PATHEXT); a bare `npm` next to `npm.cmd` is a shell
+/// script for Git Bash and can't be run, so it is only used when `name`
+/// already has one of those extensions.
+fn program_names(cmd: &str, windows: bool, pathext: &str) -> Vec<String> {
+    if !windows {
+        return vec![cmd.to_string()];
+    }
+    let exts: Vec<&str> = pathext.split(';').map(str::trim).filter(|e| e.starts_with('.')).collect();
+    let lower = cmd.to_ascii_lowercase();
+    if exts.iter().any(|e| lower.ends_with(&e.to_ascii_lowercase())) {
+        vec![cmd.to_string()]
+    } else {
+        exts.iter().map(|e| format!("{cmd}{}", e.to_ascii_lowercase())).collect()
+    }
+}
+
+/// Full path of `cmd` on PATH (with its PATHEXT extension on Windows).
+fn find_program(cmd: &str) -> Option<std::path::PathBuf> {
+    let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
+    let names = program_names(cmd, cfg!(windows), &pathext);
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).find_map(|d| names.iter().map(|n| d.join(n)).find(|f| f.is_file()))
+}
+
+/// What to start for `cmd`: the command itself on Unix. On Windows its
+/// full path, because `Command` only adds `.exe` by itself and npm, pipx
+/// and others are `.cmd` shims there; Rust runs those through cmd.exe with
+/// safe quoting of the arguments.
+pub fn program(cmd: &str) -> std::ffi::OsString {
+    if cfg!(windows) && !cmd.contains(['/', '\\']) {
+        if let Some(p) = find_program(cmd) {
+            return p.into_os_string();
+        }
+    }
+    cmd.into()
+}
+
+/// Is laih running as root (Unix) or elevated, i.e. "as administrator"
+/// (Windows)? Asked once.
+pub(crate) fn elevated() -> bool {
+    static ELEVATED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ELEVATED.get_or_init(|| {
+        if cfg!(windows) {
+            // An elevated token carries the High (or System) mandatory level.
+            let groups = output("whoami", ["/groups"]);
+            groups.contains("S-1-16-12288") || groups.contains("S-1-16-16384")
+        } else {
+            output("id", ["-u"]).trim() == "0"
+        }
+    })
+}
+
+/// The prefix that runs a command as root / administrator.
+fn root_cmd() -> Vec<String> {
+    if elevated() {
+        Vec::new()
+    } else if cfg!(windows) {
+        // gsudo elevates in the same console, so the output stays visible.
+        ["gsudo"].into_iter().filter(|c| which(c)).map(str::to_string).collect()
+    } else if !which("sudo") && which("doas") {
+        vec!["doas".to_string()]
+    } else {
+        vec!["sudo".to_string()]
+    }
+}
+
+/// "Windows 11 (10.0.22631)" from `ver`: "Microsoft Windows [Version
+/// 10.0.22631.4460]". Windows 11 still says 10.0; its builds start at 22000.
+fn windows_name(ver: &str) -> String {
+    let Some(v) = ver.split("Version").nth(1) else { return "Windows".into() };
+    let v = v.trim().trim_end_matches(']').trim();
+    let parts: Vec<&str> = v.split('.').collect();
+    let build: u32 = parts.get(2).and_then(|b| b.parse().ok()).unwrap_or(0);
+    let name = match parts.first().copied() {
+        Some("10") if build >= 22000 => "Windows 11",
+        Some("10") => "Windows 10",
+        _ => "Windows",
+    };
+    match parts.get(..3) {
+        Some(p) => format!("{name} ({})", p.join(".")),
+        None => name.to_string(),
+    }
 }
 
 fn strip_ansi(s: &str) -> String {
@@ -820,5 +899,26 @@ mod tests {
                 argv(&["sudo", "snap", "refresh"], []),
             ]
         );
+    }
+
+    #[test]
+    fn program_names_use_pathext_on_windows() {
+        assert_eq!(program_names("npm", false, ".EXE;.CMD"), ["npm"]);
+        assert_eq!(
+            program_names("npm", true, ".COM;.EXE;.BAT;.CMD"),
+            ["npm.com", "npm.exe", "npm.bat", "npm.cmd"]
+        );
+        assert_eq!(program_names("choco.exe", true, ".EXE;.CMD"), ["choco.exe"]);
+        assert_eq!(program_names("Setup.EXE", true, ".exe"), ["Setup.EXE"]);
+    }
+
+    #[test]
+    fn windows_version_names() {
+        assert_eq!(
+            windows_name("\r\nMicrosoft Windows [Version 10.0.22631.4460]\r\n"),
+            "Windows 11 (10.0.22631)"
+        );
+        assert_eq!(windows_name("Microsoft Windows [Version 10.0.19045.5131]"), "Windows 10 (10.0.19045)");
+        assert_eq!(windows_name(""), "Windows");
     }
 }

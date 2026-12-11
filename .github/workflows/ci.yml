@@ -62,3 +62,24 @@ jobs:
       - run: cargo test --locked -- --ignored live_brew
       - run: cargo build --release --locked
       - run: ./target/release/linux-app-install-helper --version
+
+  windows:
+    name: Windows (build, clippy, test)
+    runs-on: windows-latest
+    steps:
+      # actions/checkout can't fetch from SHA-256 repositories, so check out with git.
+      - name: Checkout (SHA-256 repo)
+        shell: bash
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://github.com/${{ github.repository }}.git"
+          git fetch -q --depth 1 origin "${{ github.sha }}"
+          git checkout -q FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - run: ./target/release/linux-app-install-helper.exe --version
